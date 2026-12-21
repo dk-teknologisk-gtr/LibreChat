@@ -1,28 +1,35 @@
 import { createHash, randomUUID } from 'crypto';
 import { logger } from '@librechat/data-schemas';
-import { SteerEvents } from 'librechat-data-provider';
-import type { IMongoFile } from '@librechat/data-schemas';
-import type { TFile } from 'librechat-data-provider';
+import {
+  SteerEvents,
+  CODE_APPROVAL_MODES,
+  DEFAULT_STEER_MAX_LENGTH,
+  getPromotedSteerRequestId,
+  MAX_QUEUED_TURN_REQUEST_ID_LENGTH,
+} from 'librechat-data-provider';
+import type { TFile, CodeApprovalMode } from 'librechat-data-provider';
+import type { FileRecord } from '@librechat/data-schemas';
 import type {
   GenerationProtocolVersion,
   SteerQueueItem,
   SteerReceipt,
 } from '~/stream/interfaces/IJobStore';
+import type { GenerationJobManagerClass } from '~/stream/GenerationJobManager';
 import type { SteerRequestUser } from './refs';
 import {
   STEER_ENQUEUE_NOT_RUNNING,
   STEER_ENQUEUE_QUEUE_FULL,
   STEER_ENQUEUE_RECEIPT_FULL,
 } from '~/stream/interfaces/IJobStore';
+import { backgroundChildJobRefusal, CHILD_THREAD_READ_ONLY_CODE } from '~/agents/guard';
 import { toSteerFileRef, collectFileIds, buildOwnerFilter } from './refs';
 import { GenerationJobManager } from '~/stream/GenerationJobManager';
+import { sanitizeFileForTransmit } from '../../utils/message';
 import { isSteeringSupported } from './runtime';
 import { getReferencedQuotes } from '~/utils';
 
 /** Attachment cap per steer, mirroring the composer's practical limits. */
 export const STEER_MAX_FILES = 10;
-
-const DEFAULT_STEER_MAX_LENGTH = 16000;
 
 /**
  * How long a cancel waits for its disarm to publish before answering anyway.
@@ -41,7 +48,7 @@ export type SteerFileFetcher = (
   filter: Record<string, unknown>,
   sortOptions: Record<string, unknown>,
   selectFields: Record<string, unknown>,
-) => Promise<IMongoFile[] | null | undefined>;
+) => Promise<FileRecord[] | null | undefined>;
 
 export interface SteerRequestBody {
   conversationId?: unknown;
@@ -58,6 +65,22 @@ export interface SteerRequestBody {
    *  rejection reason: on an SDK without the capability the steer still
    *  enqueues and the 202 echoes `preempt: false`. */
   preempt?: unknown;
+  /** The sender adopts a server-promoted queued turn for this steer when the
+   *  run ends without applying it (see `promotedSteers` on FINAL). */
+  promoteLeftover?: unknown;
+  /** The sender's code approval mode, carried onto a promoted turn. */
+  codeApprovalMode?: unknown;
+}
+
+/** `undefined` when the sender named no mode, `null` when it named one this
+ *  server cannot read. A promoted turn must start under the mode the sender's
+ *  own queue row would have carried, so an unreadable one keeps the steer on
+ *  the client path instead of promoting it under the deployment default. */
+function readCodeApprovalMode(value: unknown): CodeApprovalMode | null | undefined {
+  if (value == null) {
+    return undefined;
+  }
+  return CODE_APPROVAL_MODES.find((mode) => mode === value) ?? null;
 }
 
 export interface SteerCancelBody {
@@ -126,6 +149,12 @@ export interface SteerRunContext {
  * behavior); the LibreChat route wires all three.
  */
 export interface SteerRequestDeps {
+  jobs?: Pick<
+    GenerationJobManagerClass,
+    'getJob' | 'steering' | 'requestPreempt' | 'emitChunkFromAnyReplica'
+  >;
+  /** Trusted session-tool delivery, atomically fenced to the approved execution. */
+  sessionExecutionId?: string;
   /** Upper protocol bound selected by the HTTP host from the request markers
    * and its rollout gate. Direct package callers that omit it retain the
    * current-package (v2) behavior. */
@@ -218,7 +247,7 @@ async function resolveSteerFiles(
   const resolved: Partial<TFile>[] = [];
   for (const id of ids) {
     const doc = docsById.get(id);
-    const ref = doc == null ? null : toSteerFileRef(doc);
+    const ref = doc == null ? null : toSteerFileRef(sanitizeFileForTransmit(doc));
     if (ref == null) {
       return { error: 'INVALID_FILES' };
     }
@@ -236,8 +265,8 @@ function hasTenantMismatch(
 }
 
 /** DELIBERATELY quote-independent and display-metadata-independent: the
- *  legacy 3-field hash saw these same file refs before `llmDeliveryPath` was
- *  added, so a lost-ACK retry can replay its receipt across rollout versions.
+ *  legacy 3-field hash saw these same file refs before `llmDeliveryPath` and
+ *  `textPreview`, so a lost-ACK retry can replay across rollout versions.
  *  Quote identity is enforced separately via
  *  `SteerReceipt.requestedQuotesFingerprint`, which only quote-aware readers
  *  consult. */
@@ -247,7 +276,9 @@ function steerFingerprint(
   preempt: boolean,
 ): string {
   const stableFiles = (files ?? []).map((file) =>
-    Object.fromEntries(Object.entries(file).filter(([key]) => key !== 'llmDeliveryPath')),
+    Object.fromEntries(
+      Object.entries(file).filter(([key]) => key !== 'llmDeliveryPath' && key !== 'textPreview'),
+    ),
   );
   return createHash('sha256')
     .update(JSON.stringify({ text, files: stableFiles, preempt }))
@@ -353,27 +384,34 @@ async function markSteerFilesUsed(
   return false;
 }
 
-function publishSteerUpdate(streamId: string, createdAt: number, item: SteerQueueItem): void {
-  void GenerationJobManager.emitChunkFromAnyReplica(
-    streamId,
-    {
-      event: SteerEvents.ON_STEER_UPDATED,
-      data: {
-        conversationId: streamId,
-        steers: [
-          {
-            steerId: item.steerId,
-            ...(item.clientSteerId && { clientSteerId: item.clientSteerId }),
-            preempt: item.preempt === true,
-            preemptRevision: item.preemptRevision ?? 0,
-          },
-        ],
+function publishSteerUpdate(
+  streamId: string,
+  createdAt: number,
+  item: SteerQueueItem,
+  jobs: NonNullable<SteerRequestDeps['jobs']> = GenerationJobManager,
+): void {
+  void jobs
+    .emitChunkFromAnyReplica(
+      streamId,
+      {
+        event: SteerEvents.ON_STEER_UPDATED,
+        data: {
+          conversationId: streamId,
+          steers: [
+            {
+              steerId: item.steerId,
+              ...(item.clientSteerId && { clientSteerId: item.clientSteerId }),
+              preempt: item.preempt === true,
+              preemptRevision: item.preemptRevision ?? 0,
+            },
+          ],
+        },
       },
-    },
-    createdAt,
-  ).catch((error) =>
-    logger.warn(`[steering] Failed to publish steer update for ${streamId}`, error),
-  );
+      createdAt,
+    )
+    .catch((error) =>
+      logger.warn(`[steering] Failed to publish steer update for ${streamId}`, error),
+    );
 }
 
 /**
@@ -404,6 +442,7 @@ async function handleSteerRequestInternal(
   deps: SteerRequestDeps,
   protocol: SteerProtocolContext,
 ): Promise<SteerRequestResult> {
+  const jobs = deps.jobs ?? GenerationJobManager;
   const conversationId = body.conversationId;
   if (typeof conversationId !== 'string' || !conversationId || conversationId === 'new') {
     return { status: 400, body: { code: 'INVALID_CONVERSATION' } };
@@ -459,9 +498,9 @@ async function handleSteerRequestInternal(
    * lost-ACK proof and the client can resend already-accepted text. The host
    * and request still have to advertise v2 before any receipt surface is
    * touched; the receipt itself then proves that its generation was v2. */
-  const job = await GenerationJobManager.getJob(streamId);
+  const job = await jobs.getJob(streamId);
   if (protocol.value === 2 && typeof clientSteerId === 'string') {
-    const receipt = await GenerationJobManager.steering.getReceipt(streamId, clientSteerId);
+    const receipt = await jobs.steering.getReceipt(streamId, clientSteerId);
     if (receipt != null) {
       if (receipt.userId !== (user.id ?? '') || hasTenantMismatch(receipt, user)) {
         return { status: 403, body: { code: 'UNAUTHORIZED' } };
@@ -521,6 +560,11 @@ async function handleSteerRequestInternal(
   if (expectedGeneration.value != null && job.createdAt !== expectedGeneration.value) {
     return { status: 409, body: { code: 'RUN_REPLACED' } };
   }
+  /** The subagent task store runs a background child and injects guidance through its
+   *  own control path; a steer queued here would be accepted and never drained. */
+  if (backgroundChildJobRefusal(job) != null) {
+    return { status: 409, body: { code: CHILD_THREAD_READ_ONLY_CODE } };
+  }
 
   /** A steer is model-bound instruction text for the ORIGINATING agent, so it
    *  must clear the same role/ACL gates the chat path runs — revoked access
@@ -543,7 +587,7 @@ async function handleSteerRequestInternal(
   /** AFTER the job checks: a steer racing run completion must get 404 (the
    *  client sends immediately) — a 501 here would queue it client-side with
    *  no remaining run-end signal to ever drain it. */
-  if (!isSteeringSupported()) {
+  if (job.metadata.assistantProtected || job.metadata.assistantBatch || !isSteeringSupported()) {
     return { status: 501, body: { code: 'STEER_UNSUPPORTED' } };
   }
   if (deps.requireIdempotentDelivery === true && protocol.value !== 2) {
@@ -581,7 +625,7 @@ async function handleSteerRequestInternal(
    * this replica IS the owner the probe is redundant anyway: the flag it
    * would consult is the one this process already wrote at `createJob`.
    */
-  const owner = wantsPreempt ? ((await GenerationJobManager.getJob(streamId)) ?? job) : job;
+  const owner = wantsPreempt ? ((await jobs.getJob(streamId)) ?? job) : job;
   /**
    * The re-read may have crossed a replacement. Every guard above — ownership,
    * tenant, paused-state, agent ACL — was evaluated against `job`, so a
@@ -623,14 +667,25 @@ async function handleSteerRequestInternal(
   const ownerAcceptsQuotes =
     owner.metadata?.steerQuotesExecutionId != null &&
     owner.metadata.steerQuotesExecutionId === owner.metadata.providerExecutionId;
+  const promotionApprovalMode = readCodeApprovalMode(body.codeApprovalMode);
   const item: SteerQueueItem = {
     steerId: randomUUID(),
     ...(protocol.value === 2 && typeof clientSteerId === 'string' && { clientSteerId }),
     text,
+    ...(deps.sessionExecutionId && { sessionExecutionId: deps.sessionExecutionId }),
     userId: user.id ?? '',
     createdAt: Date.now(),
     ...(queuedFiles && { files: queuedFiles }),
     ...(quotes != null && ownerAcceptsQuotes && { quotes }),
+    ...(body.promoteLeftover === true &&
+      protocol.value === 2 &&
+      typeof clientSteerId === 'string' &&
+      /** The promoted turn is keyed by this id, so it must fit a request id. */
+      getPromotedSteerRequestId(clientSteerId).length <= MAX_QUEUED_TURN_REQUEST_ID_LENGTH &&
+      promotionApprovalMode !== null && {
+        promoteLeftover: true,
+        ...(promotionApprovalMode != null && { codeApprovalMode: promotionApprovalMode }),
+      }),
   };
   /**
    * Fenced to the generation the capability decision was made against. The
@@ -646,7 +701,7 @@ async function handleSteerRequestInternal(
   let persistedItem: SteerQueueItem = item;
   let preemptRevision: number | undefined;
   if (protocol.value === 2 && typeof clientSteerId === 'string') {
-    const result = await GenerationJobManager.steering.enqueueWithReceipt(
+    const result = await jobs.steering.enqueueWithReceipt(
       streamId,
       item,
       {
@@ -689,7 +744,7 @@ async function handleSteerRequestInternal(
       preemptRevision = result.item.preemptRevision;
     }
   } else {
-    const result = await GenerationJobManager.steering.enqueueVersioned(
+    const result = await jobs.steering.enqueueVersioned(
       streamId,
       item,
       wantsPreempt,
@@ -708,7 +763,7 @@ async function handleSteerRequestInternal(
      * (agent ACL and attachment resolution can both await). Preserve the
      * paused contract for this same generation: clients queue on 409, while
      * 404 intentionally converts terminal/replaced runs into normal sends. */
-    const liveJob = await GenerationJobManager.getJob(streamId);
+    const liveJob = await jobs.getJob(streamId);
     if (liveJob?.createdAt === owner.createdAt && liveJob.status === 'requires_action') {
       return { status: 409, body: { code: 'RUN_PAUSED' } };
     }
@@ -734,7 +789,7 @@ async function handleSteerRequestInternal(
    * client id to the accepted server item instead of exposing unsafe local
    * edit/queue/remove actions for words the server already owns. */
   if (protocol.value === 2 && persistedItem.clientSteerId != null) {
-    publishSteerUpdate(streamId, owner.createdAt, persistedItem);
+    publishSteerUpdate(streamId, owner.createdAt, persistedItem, jobs);
   }
 
   /**
@@ -762,27 +817,29 @@ async function handleSteerRequestInternal(
      * clientSteerId receipt makes a lost-202 retry return this same item; a
      * lost publish merely takes the documented tool-boundary fallback.
      */
-    void GenerationJobManager.requestPreempt(
-      streamId,
-      persistedItem.steerId,
-      owner.createdAt,
-      protocol.value === 2 ? preemptRevision : undefined,
-    ).then(
-      (armed) => {
-        if (!armed) {
-          logger.warn(
-            `[handleSteerRequest] Preempt arm not confirmed for ${streamId} steer=${persistedItem.steerId}; ` +
-              'the steer remains queued and will inject at the next boundary',
+    void jobs
+      .requestPreempt(
+        streamId,
+        persistedItem.steerId,
+        owner.createdAt,
+        protocol.value === 2 ? preemptRevision : undefined,
+      )
+      .then(
+        (armed) => {
+          if (!armed) {
+            logger.warn(
+              `[handleSteerRequest] Preempt arm not confirmed for ${streamId} steer=${persistedItem.steerId}; ` +
+                'the steer remains queued and will inject at the next boundary',
+            );
+          }
+        },
+        (error: unknown) => {
+          logger.error(
+            `[handleSteerRequest] Preempt arm failed for ${streamId} steer=${persistedItem.steerId}:`,
+            error,
           );
-        }
-      },
-      (error: unknown) => {
-        logger.error(
-          `[handleSteerRequest] Preempt arm failed for ${streamId} steer=${persistedItem.steerId}:`,
-          error,
-        );
-      },
-    );
+        },
+      );
   }
 
   return {
@@ -1066,6 +1123,10 @@ async function handleSteerArmInternal(
   }
   if (expectedGeneration.value != null && job.createdAt !== expectedGeneration.value) {
     return { status: 409, body: { code: 'RUN_REPLACED' } };
+  }
+
+  if (job.metadata.assistantProtected || job.metadata.assistantBatch) {
+    return { status: 501, body: { code: 'STEER_UNSUPPORTED' } };
   }
 
   /**

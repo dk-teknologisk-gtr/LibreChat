@@ -1,23 +1,43 @@
 import { Keyv } from 'keyv';
 import mongoose from 'mongoose';
+import { randomUUID } from 'node:crypto';
 import { MongoMemoryServer } from 'mongodb-memory-server';
 import { ResourceType, PrincipalType } from 'librechat-data-provider';
 import {
+  createPostgresFavoriteBackend,
+  createPostgresDatabase,
+  migratePostgres,
+  importFavorites,
   createModels,
   createMethods,
   tenantStorage,
   createSkillDeletionPersistenceAdapter,
+  createConnections,
+  createSubscriptions,
   logger,
 } from '@librechat/data-schemas';
+import type { PostgresDatabase } from '@librechat/data-schemas';
 import type { AppConfig } from '@librechat/data-schemas';
 import type { CheckpointDeletion } from '~/agents/checkpoints/deletion';
 import type { UserErasureDeps, MCPOAuthErasureHooks } from './erasure';
 import type { MCPOAuthTokens } from '~/mcp/oauth/types';
+import type { ErasureFile } from './resolver';
+import {
+  deleteUserMCPServers,
+  eraseUserData,
+  eraseAccountData,
+  cancelUserDataDeletion,
+  createUserDeletionAttempt,
+} from './erasure';
+import { autoMigrateLegacyLink, deleteAllSharedLinksWithCleanup } from '~/shared-links/service';
 import { MCPOAuthHandler, MCPTokenStorage, getMCPOAuthLeaseId } from '~/mcp/oauth';
-import { deleteAllSharedLinksWithCleanup } from '~/shared-links/service';
+import { createDeleteFileWithSecondaryStorage } from '../files/storage';
 import { createSkillDeletionService } from '../skills/deletionService';
-import { deleteUserMCPServers, eraseUserData } from './erasure';
+import { runFileEmbeddingRecovery } from '../files/embeddingRecovery';
+import { createFileProvisionRecovery } from '../files/operations';
 import { cleanupMCPServerOAuth } from '~/mcp/oauth/cleanup';
+import { createFavoriteRuntime } from '~/app/persistence';
+import { createVectorFileDeleter } from '../files/rag';
 import { FlowStateManager } from '~/flow/manager';
 
 /** Stored OAuth credentials are encrypted with a key read when the module loads. */
@@ -40,7 +60,7 @@ beforeAll(async () => {
 
 afterAll(async () => {
   await mongoose.disconnect();
-  await mongo.stop();
+  await mongo?.stop();
 });
 
 afterEach(async () => {
@@ -52,6 +72,18 @@ const count = (name: string, filter: Record<string, unknown>) => model(name).cou
 
 async function seedUser(userId: mongoose.Types.ObjectId) {
   const user = userId.toString();
+  await tenantStorage.run({ tenantId: 'tenant-1' }, () =>
+    createSubscriptions(mongoose).create(user, {
+      connection: 'conn_1',
+      agentId: 'agent_1',
+      events: ['github.check_suite.completed'],
+      target: 'new',
+      prompt: 'Look at the failing checks.',
+      actors: 'write',
+      bots: false,
+      enabled: true,
+    }),
+  );
   const skillId = new mongoose.Types.ObjectId();
   const mcpServerId = new mongoose.Types.ObjectId();
   const legacyServerId = new mongoose.Types.ObjectId();
@@ -105,7 +137,35 @@ async function seedUser(userId: mongoose.Types.ObjectId) {
     oldRefreshTokenHash: `hash-${user}`,
     encryptedNewRefreshToken: 'encrypted',
   });
-  return { skillId, mcpServerId, legacyServerId };
+  const created = await methods.createArtifact(
+    {
+      author: userId,
+      title: 'Report',
+      kind: 'html',
+      files: [{ path: 'index.html', content: user }],
+    },
+    { fileSize: 1000, versionSize: 1000, files: 5, versions: 5, labelled: 5, uploads: 5 },
+  );
+  if (!created.ok) throw new Error(created.error.code);
+  const { _id: artifactId, artifactId: artifact } = created.value.artifact;
+  await methods.saveArtifactReport({
+    user,
+    number: 1,
+    source: 'viewer',
+    renderId: 'one',
+    artifactId: artifact,
+    expiresAt: new Date(Date.now() + 86_400_000),
+    report: { status: 'ok', errors: [], violations: [], failedRequests: [] },
+  });
+  await methods.grantPermission(
+    PrincipalType.USER,
+    userId,
+    ResourceType.ARTIFACT,
+    artifactId,
+    OWNER_BITS,
+    userId,
+  );
+  return { skillId, mcpServerId, legacyServerId, artifact };
 }
 
 function createDeps() {
@@ -122,18 +182,21 @@ function createDeps() {
       order.push('acknowledge');
     }),
   };
-  const deps: UserErasureDeps = {
+  const deps = {
     ...methods,
     openCheckpointDeletion: jest.fn(async () => checkpointDeletion),
     deleteSharedLinks: deleteAllSharedLinksWithCleanup,
-    deleteStoredFiles: jest.fn(async (files) => {
+    deleteSubscriptions: createSubscriptions(mongoose).purge,
+    withdrawTokenConnections: createConnections(mongoose).withdrawAdded,
+    deleteStoredFiles: jest.fn(async (files: ErasureFile[]) => {
       order.push('deleteStoredFiles');
       return { deletedFileIds: files.map((file) => file.file_id), failedFileIds: [] };
     }),
     invalidateMCPServerTools: jest.fn(async () => undefined),
     disconnectMCPServer: jest.fn(async () => undefined),
   };
-  return { deps, checkpointDeletion, order };
+  const legacy: UserErasureDeps = deps;
+  return { deps: legacy, plain: deps, checkpointDeletion, order };
 }
 
 async function finishSkillCleanup(skillId: mongoose.Types.ObjectId) {
@@ -161,15 +224,49 @@ async function finishSkillCleanup(skillId: mongoose.Types.ObjectId) {
 }
 
 describe('eraseUserData', () => {
-  it('clears skills, MCP servers, shared links, file objects and checkpoints', async () => {
+  const entries = ['plain', 'legacy'] as const;
+  it.each(entries)('@scenario:erasure clears only the target via %s', async (entry) => {
     const userId = new mongoose.Types.ObjectId();
     const otherId = new mongoose.Types.ObjectId();
     const user = userId.toString();
-    const { skillId } = await seedUser(userId);
+    const { skillId, artifact } = await seedUser(userId);
     const other = await seedUser(otherId);
-    const { deps, checkpointDeletion, order } = createDeps();
+    const revision = (
+      skill: mongoose.Types.ObjectId,
+      toVersion: number,
+      by: mongoose.Types.ObjectId,
+    ) => ({
+      skillId: skill,
+      attemptId: randomUUID(),
+      author: skill.equals(skillId) ? userId : otherId,
+      userId: by,
+      status: 'committed',
+      fromVersion: toVersion - 1,
+      toVersion,
+    });
+    await model('SkillRevision').insertMany([
+      revision(skillId, 2, userId),
+      revision(other.skillId, 2, userId),
+      revision(other.skillId, 3, otherId),
+    ]);
+    for (const owner of [userId, otherId]) {
+      await model('Balance').insertOne({ user: owner, tokenCredits: 1 });
+      await model('AgentApiKey').insertOne({ userId: owner, keyHash: owner.toString() });
+    }
+    const legacy = mongoose.connection.db!.collection('assistants');
+    const owned = await legacy.insertOne({ user: userId, tenantId: 'tenant-1' });
+    const unrelated = await legacy.insertOne({ user: otherId, tenantId: 'tenant-1' });
+    const handoffs = mongoose.connection.db!.collection('session_handoffs');
+    await handoffs.insertMany([
+      { userId: user, tenantId: 'tenant-1' },
+      { userId: user, tenantId: null },
+      { userId: otherId.toString(), tenantId: 'tenant-1' },
+    ]);
+    const { deps, plain, checkpointDeletion, order } = createDeps();
 
-    await eraseUserData({ userId: user, tenantId: 'tenant-1', checkpointer: { ttl: 60 } }, deps);
+    const params = { userId: user, tenantId: 'tenant-1', checkpointer: { ttl: 60 } };
+    if (entry === 'plain') await eraseAccountData(params, plain);
+    else await eraseUserData(params, deps);
 
     expect(deps.openCheckpointDeletion).toHaveBeenCalledWith(user, 'tenant-1', undefined, {
       ttl: 60,
@@ -177,6 +274,14 @@ describe('eraseUserData', () => {
     expect(checkpointDeletion.remember).toHaveBeenCalledWith([`convo-${user}`]);
     expect(order.slice(0, 3)).toEqual(['remember', 'cleanup', 'acknowledge']);
     expect(await count('Conversation', { user })).toBe(0);
+    expect(await legacy.findOne({ _id: owned.insertedId })).toBeNull();
+    expect(await legacy.findOne({ _id: unrelated.insertedId })).not.toBeNull();
+    expect(await handoffs.countDocuments({ userId: user })).toBe(0);
+    expect(await handoffs.countDocuments({ userId: otherId.toString() })).toBe(1);
+    expect(await count('Balance', { user: userId })).toBe(0);
+    expect(await count('Balance', { user: otherId })).toBe(1);
+    expect(await count('AgentApiKey', { userId })).toBe(0);
+    expect(await count('AgentApiKey', { userId: otherId })).toBe(1);
 
     expect(deps.deleteStoredFiles).toHaveBeenCalledTimes(1);
     const storedFiles = (deps.deleteStoredFiles as jest.Mock).mock.calls[0][0];
@@ -189,6 +294,9 @@ describe('eraseUserData', () => {
     expect(await methods.getSkillById(skillId)).toBeNull();
     expect(await count('Skill', { _id: skillId, deletionNeedsJournal: true })).toBe(1);
     expect(await count('SkillFile', { skillId })).toBe(1);
+    expect(await methods.getArtifact(artifact)).toBeNull();
+    expect(await count('ArtifactVersion', { artifactId: artifact })).toBe(0);
+    expect(await count('ArtifactReport', { user: userId })).toBe(0);
     expect(await count('MCPServer', { author: userId })).toBe(0);
     expect(deps.invalidateMCPServerTools).toHaveBeenCalledWith(`acl-${user}`);
     expect(deps.invalidateMCPServerTools).toHaveBeenCalledWith(`legacy-${user}`);
@@ -197,14 +305,21 @@ describe('eraseUserData', () => {
     expect(await count('SharedLink', { user })).toBe(0);
     expect(await count('AclEntry', { principalId: userId })).toBe(0);
     await finishSkillCleanup(skillId);
+    expect(await count('SkillRevision', { skillId })).toBe(0);
+    expect(await count('SkillRevision', { skillId: other.skillId, userId })).toBe(0);
+    expect(await count('SkillRevision', { skillId: other.skillId })).toBe(2);
+    expect(await count('SkillRevision', { userId: otherId })).toBe(1);
     expect(await count('Transaction', { user: userId })).toBe(0);
     expect(await count('ToolFavorite', { user: userId })).toBe(0);
     expect(await count('ChatProject', { user })).toBe(0);
     expect(await count('AgentQueuedTurn', { user: userId })).toBe(0);
     expect(await count('AgentQueuedTurnSequence', { user: userId })).toBe(0);
     expect(await count('RefreshTokenBridge', { userId: user })).toBe(0);
+    expect(await count('AgentEventSubscription', { user: userId })).toBe(0);
 
     expect(await count('Skill', { _id: other.skillId })).toBe(1);
+    expect(await methods.getArtifactSnapshot(other.artifact)).not.toBeNull();
+    expect(await count('ArtifactReport', { user: otherId })).toBe(1);
     expect(await count('MCPServer', { author: otherId })).toBe(2);
     expect(await count('SharedLink', { user: otherId.toString() })).toBe(1);
     expect(await count('File', { user: otherId })).toBe(2);
@@ -214,6 +329,7 @@ describe('eraseUserData', () => {
     expect(await count('AgentQueuedTurn', { user: otherId })).toBe(1);
     expect(await count('AgentQueuedTurnSequence', { user: otherId })).toBe(1);
     expect(await count('RefreshTokenBridge', { userId: otherId.toString() })).toBe(1);
+    expect(await count('AgentEventSubscription', { user: otherId })).toBe(1);
   });
 
   it('keeps new file retry anchors and provider credentials after concurrent provisioning', async () => {
@@ -225,6 +341,7 @@ describe('eraseUserData', () => {
       await model('File').insertOne({
         user: userId,
         file_id: 'newly-provisioned',
+        trashedAt: new Date(),
         metadata: { codeEnvRefs: { default: { file_id: 'remote-copy' } } },
       });
       return { deletedFileIds: files.map((file) => file.file_id), failedFileIds: [] };
@@ -236,7 +353,56 @@ describe('eraseUserData', () => {
     );
     expect(await count('File', { user: userId, file_id: 'newly-provisioned' })).toBe(1);
     expect(deleteKeys).not.toHaveBeenCalled();
-    expect(getFiles).toHaveBeenNthCalledWith(2, { user }, undefined, { _id: 1 }, 1);
+    expect(getFiles).toHaveBeenNthCalledWith(2, { user }, undefined, { _id: 1 }, 1, {
+      includeTrashed: true,
+    });
+  });
+
+  it('withdraws event connections made with the account token, and no others', async () => {
+    const userId = new mongoose.Types.ObjectId();
+    const otherId = new mongoose.Types.ObjectId();
+    const connections = createConnections(mongoose);
+    const add = (createdBy: string) =>
+      connections.token({
+        account: { id: '42', name: 'octocat' },
+        token: 'github_pat_example_token',
+        secret: 'a-webhook-secret-of-some-length',
+        createdBy,
+      });
+    const { own, others } = await tenantStorage.run({ tenantId: 'tenant-1' }, async () => {
+      await connections.bind({
+        provider: 'github',
+        installation: '7',
+        account: { id: '1', name: 'acme' },
+        createdBy: userId.toString(),
+      });
+      return { own: await add(userId.toString()), others: await add(otherId.toString()) };
+    });
+    if (!own.resourceId) throw new Error('The connection has no access entries to share');
+    await methods.grantPermission(
+      PrincipalType.USER,
+      otherId,
+      ResourceType.EVENT_CONNECTION,
+      own.resourceId,
+      1,
+      userId,
+    );
+    const { plain } = createDeps();
+    const erase = () => eraseAccountData({ userId: userId.toString() }, plain);
+
+    /** A later step fails: the connection stays withdrawn and the retry leaves it as it is. */
+    jest.spyOn(plain, 'deleteSchedulesByUser').mockRejectedValueOnce(new Error('unavailable'));
+    await expect(erase()).rejects.toThrow('unavailable');
+    expect(await count('AgentEventConnection', { id: own.id, status: 'suspended' })).toBe(1);
+    await erase();
+
+    await expect(connections.held(own.id)).resolves.toMatchObject({
+      connection: { removing: true, status: 'suspended' },
+      revision: 1,
+    });
+    await expect(connections.pending(10)).resolves.toEqual([own.id]);
+    expect(await count('AgentEventConnection', { id: others.id, status: 'active' })).toBe(1);
+    expect(await count('AgentEventConnection', { installation: '7', status: 'active' })).toBe(1);
   });
 
   it('keeps the transaction ledger when the operator retains it', async () => {
@@ -492,6 +658,193 @@ describe('eraseUserData', () => {
     expect(await count('MCPServer', { author: userId })).toBe(2);
   });
 
+  it.each(['readers', 'owners', 'cutoff', 'rag'])(
+    'preflights %s before deleting chats',
+    async (blocker) => {
+      const owner = new mongoose.Types.ObjectId();
+      const userId = owner.toString();
+      await seedUser(owner);
+      await model('Message').insertOne({
+        user: userId,
+        messageId: 'message',
+        conversationId: `convo-${userId}`,
+      });
+      await model('File').updateOne(
+        { user: owner },
+        {
+          $set: {
+            embedded: true,
+            trashedAt: new Date(),
+            ...(blocker !== 'owners' && {
+              embeddingOwnersComplete: true,
+              embeddingOwnersTrackedAt: new Date(),
+            }),
+          },
+        },
+      );
+      const { deps } = createDeps();
+      await expect(
+        eraseUserData(
+          {
+            userId,
+            ragEnabled: blocker !== 'rag',
+            fileConfig: {
+              retainedFileCleanup: blocker !== 'readers',
+              vectorOwnershipTrackingStart:
+                blocker === 'cutoff' ? undefined : '2020-01-01T00:00:00Z',
+            },
+          },
+          deps,
+        ),
+      ).rejects.toThrow('Stored file deletion preflight failed');
+      expect(deps.openCheckpointDeletion).not.toHaveBeenCalled();
+      expect(deps.deleteStoredFiles).not.toHaveBeenCalled();
+      expect(await count('Conversation', { user: userId })).toBe(1);
+      expect(await count('Message', { user: userId })).toBe(1);
+      expect(await count('File', { user: owner })).toBe(2);
+    },
+  );
+
+  it('finishes erasure after offline legacy recovery without backdating ownership', async () => {
+    const owner = new mongoose.Types.ObjectId();
+    const userId = owner.toString();
+    await seedUser(owner);
+    const { insertedId } = await model('File').insertOne({
+      user: owner,
+      file_id: 'legacy',
+      source: 'local',
+      embedded: true,
+      metadata: { embeddedEntities: ['known-agent'] },
+    });
+    const { deps } = createDeps();
+    const params = { userId };
+    await expect(eraseUserData(params, deps)).rejects.toThrow(
+      'Stored file deletion preflight failed',
+    );
+    const recovery = {
+      connect: jest.fn(),
+      disconnect: jest.fn(),
+      reconcile: methods.reconcileOfflineFileEmbeddings,
+      write: jest.fn(),
+      writeError: jest.fn(),
+    };
+    const args = [String(insertedId), userId, '--no-tenant', '--confirm-offline-vectors-absent'];
+    expect(await runFileEmbeddingRecovery(args.slice(0, -1), recovery)).toBe(2);
+    expect(recovery.connect).not.toHaveBeenCalled();
+    expect(
+      await runFileEmbeddingRecovery(
+        [args[0], String(new mongoose.Types.ObjectId()), ...args.slice(2)],
+        recovery,
+      ),
+    ).toBe(1);
+    expect(
+      await runFileEmbeddingRecovery([args[0], userId, 'wrong-tenant', args[3]], recovery),
+    ).toBe(1);
+    await model('File').updateOne(
+      { _id: insertedId },
+      { $set: { 'storageOperations.provisioning': ['active'] } },
+    );
+    expect(await runFileEmbeddingRecovery(args, recovery)).toBe(1);
+    await model('File').updateOne({ _id: insertedId }, { $unset: { storageOperations: '' } });
+    expect(await count('File', { _id: insertedId, embedded: true })).toBe(1);
+    expect(await runFileEmbeddingRecovery(args, recovery)).toBe(0);
+    expect(await runFileEmbeddingRecovery(args, recovery)).toBe(0);
+    expect(
+      await count('File', {
+        _id: insertedId,
+        embedded: false,
+        embeddingOwnersComplete: { $exists: false },
+        'metadata.embeddedEntities': { $exists: false },
+        'metadata.searchDestination': true,
+      }),
+    ).toBe(1);
+    await eraseUserData(params, deps);
+    expect(await count('File', { user: owner })).toBe(0);
+    expect(await count('Conversation', { user: userId })).toBe(0);
+  });
+
+  it('resumes account erasure after a tracked File Search namespace temporarily fails', async () => {
+    const owner = new mongoose.Types.ObjectId();
+    const userId = owner.toString();
+    await seedUser(owner);
+    const fileId = `file-a-${userId}`;
+    await model('File').updateOne(
+      { user: owner, file_id: fileId },
+      {
+        $set: {
+          embedded: true,
+          embeddingOwnersComplete: true,
+          embeddingOwnersTrackedAt: new Date(),
+          metadata: { embeddedEntities: ['agent'] },
+        },
+      },
+    );
+    const fileConfig = {
+      retainedFileCleanup: true,
+      vectorOwnershipTrackingStart: '2020-01-01T00:00:00Z',
+    };
+    const baseUrl = 'http://rag.test';
+    const env = jest.replaceProperty(process, 'env', { ...process.env, RAG_API_URL: undefined });
+    const namespaces = new Set(['agent', 'default']);
+    let outage = true;
+    const httpClient = {
+      delete: jest
+        .fn()
+        .mockImplementation(async (_url: string, req: { params?: { entity_id?: string } }) => {
+          const namespace = req.params?.entity_id ?? 'default';
+          if (namespace === 'agent' && outage) throw new Error('RAG unavailable');
+          if (!namespaces.delete(namespace)) {
+            throw Object.assign(new Error('Already absent'), { response: { status: 404 } });
+          }
+        }),
+      get: jest.fn().mockResolvedValue({ data: [] }),
+    };
+    const deleteVectors = createVectorFileDeleter({
+      baseUrl,
+      httpClient,
+      generateToken: () => 'token',
+      ownershipTrackingStart: fileConfig.vectorOwnershipTrackingStart,
+    });
+    const primary = jest.fn(async () => undefined);
+    const deleteStorage = createDeleteFileWithSecondaryStorage<
+      { user: { id: string }; config: { fileConfig: typeof fileConfig } },
+      Parameters<UserErasureDeps['deleteStoredFiles']>[0][number],
+      never
+    >({
+      source: 'local',
+      deleteFile: primary,
+      getDeleteFile: () => (req, file) => deleteVectors({ user: req.user }, file),
+      fileStorage: { ...methods, recovery: createFileProvisionRecovery() },
+      clearFileEmbeddings: methods.clearFileEmbeddings,
+      isFileStorageClean: methods.isFileStorageClean,
+      logger,
+    });
+    const { deps } = createDeps();
+    deps.deleteStoredFiles = async (files) => {
+      for (const file of files) {
+        if (file.file_id === fileId)
+          await deleteStorage({ user: { id: userId }, config: { fileConfig } }, file);
+      }
+      return { deletedFileIds: files.map((file) => file.file_id), failedFileIds: [] };
+    };
+    try {
+      await expect(eraseUserData({ userId, fileConfig, ragEnabled: true }, deps)).rejects.toThrow(
+        'Vector deletion was not confirmed',
+      );
+      expect(primary).not.toHaveBeenCalled();
+      expect(namespaces).toEqual(new Set(['agent']));
+      expect(await count('File', { user: owner, file_id: fileId, embedded: true })).toBe(1);
+      outage = false;
+      await eraseUserData({ userId, fileConfig, ragEnabled: true }, deps);
+      expect(httpClient.get).toHaveBeenCalledTimes(1);
+      expect(primary).toHaveBeenCalledTimes(1);
+      expect(namespaces.size).toBe(0);
+      expect(await count('File', { user: owner })).toBe(0);
+    } finally {
+      env.restore();
+    }
+  });
+
   it('removes stored files while the user keys their provider clients need still exist', async () => {
     const userId = new mongoose.Types.ObjectId();
     await seedUser(userId);
@@ -544,6 +897,29 @@ describe('eraseUserData', () => {
     expect(deleteUserPrompts).toHaveBeenCalledWith(userId.toString());
   });
 
+  it('names the member tenant when removing the user from groups, for cache eviction', async () => {
+    const userId = new mongoose.Types.ObjectId();
+    await seedUser(userId);
+    const groupId = new mongoose.Types.ObjectId();
+    await model('Group').insertOne({
+      _id: groupId,
+      name: 'Team',
+      source: 'local',
+      tenantId: 'tenant-1',
+      memberIds: [userId.toString()],
+    });
+    const { deps } = createDeps();
+    const removeUserFromAllGroups = jest.fn(deps.removeUserFromAllGroups);
+
+    await eraseUserData(
+      { userId: userId.toString(), tenantId: 'tenant-1' },
+      { ...deps, removeUserFromAllGroups },
+    );
+
+    expect(removeUserFromAllGroups).toHaveBeenCalledWith(userId.toString(), 'tenant-1');
+    expect(await count('Group', { _id: groupId, memberIds: userId.toString() })).toBe(0);
+  });
+
   for (const modelName of ['Agent', 'PromptGroup']) {
     it(`keeps the account erasable when the ${modelName} lookup fails`, async () => {
       const userId = new mongoose.Types.ObjectId();
@@ -564,6 +940,34 @@ describe('eraseUserData', () => {
       expect(await count('MCPServer', { author: userId })).toBe(2);
     });
   }
+
+  it('leaves no grant on a legacy shared link first viewed while the account is erased', async () => {
+    const userId = new mongoose.Types.ObjectId();
+    const user = userId.toString();
+    await seedUser(userId);
+    await methods.seedDefaultRoles();
+    const link = {
+      _id: new mongoose.Types.ObjectId(),
+      user,
+      conversationId: `legacy-${user}`,
+      shareId: `legacy-${user}`,
+      isPublic: true,
+    };
+    await model('SharedLink').insertOne(link);
+    const { deps } = createDeps();
+    deps.deleteSharedLinks = (id) => deleteAllSharedLinksWithCleanup(id, { awaitCleanup: true });
+    /** The view read the link before the erasure reached it, and grants after its ACL cleanup. */
+    const deleteLinks = model('SharedLink').deleteMany.bind(model('SharedLink'));
+    jest.spyOn(model('SharedLink'), 'deleteMany').mockImplementationOnce(async (...args) => {
+      await autoMigrateLegacyLink(link);
+      return deleteLinks(...args);
+    });
+
+    await eraseUserData({ userId: user }, deps);
+
+    expect(await count('SharedLink', { user })).toBe(0);
+    expect(await count('AclEntry', { resourceId: link._id })).toBe(0);
+  });
 });
 
 describe('removing a shared MCP server with its owner', () => {
@@ -901,5 +1305,334 @@ describe('removing a shared MCP server with its owner', () => {
       expect(MCPTokenStorage.isRefreshTeardownActive(id.toString(), serverName)).toBe(false);
     }
     expect(await count('MCPServer', { _id: mcpServerId })).toBe(1);
+  });
+});
+
+const realPostgres = process.env.PG_TEST_URL ? describe : describe.skip;
+realPostgres('attempt-scoped PostgreSQL account erasure', () => {
+  const schema = `erasure_${randomUUID().replace(/-/g, '')}`;
+  const config = { favorites: 'postgres', postgres: { connectionStringEnv: 'PG_TEST_URL' } };
+  const options = {
+    connectionString: process.env.PG_TEST_URL ?? '',
+    max: 2,
+    maxWaiting: 10,
+    acquireTimeoutMs: 1000,
+    queryTimeoutMs: 5000,
+    idleTimeoutMs: 1000,
+  };
+  let admin: PostgresDatabase;
+  let db: PostgresDatabase;
+  beforeAll(async () => {
+    admin = createPostgresDatabase(options);
+    await admin.query(`CREATE SCHEMA ${schema}`);
+    const url = new URL(options.connectionString);
+    url.searchParams.set('options', `-c search_path=${schema}`);
+    options.connectionString = url.toString();
+    db = createPostgresDatabase(options);
+    await migratePostgres(db);
+    await importFavorites(db, async function* () {}, {
+      offline: true,
+      verifiedEmpty: true,
+      batchSize: 10,
+    });
+  });
+  afterAll(async () => {
+    await db.close();
+    await admin.query(`DROP SCHEMA ${schema} CASCADE`);
+    await admin.close();
+  });
+  async function setup() {
+    const userId = new mongoose.Types.ObjectId().toString();
+    const startedAt = new Date();
+    const deletionAttemptId = randomUUID();
+    await model('User').insertOne({
+      _id: new mongoose.Types.ObjectId(userId),
+      agentTriggerDeletionStartedAt: startedAt,
+      agentTriggerDeletionAttemptId: deletionAttemptId,
+    });
+    const runtime = createFavoriteRuntime(
+      methods,
+      { PG_TEST_URL: options.connectionString },
+      createPostgresFavoriteBackend,
+    );
+    await runtime.initialize(config);
+    const { deps } = createDeps();
+    const erasure = { ...deps, ...runtime.methods };
+    const cancel = { ...methods, ...runtime.methods };
+    const params = { userId, startedAt, deletionAttemptId };
+    const favorite = { userId, itemType: 'tool', itemId: 'saved' } as const;
+    await runtime.methods.addToolFavorite(favorite);
+    return { runtime, erasure, cancel, params, favorite };
+  }
+  it('unfences a retained account after a later cascade failure, including after restart', async () => {
+    const { runtime, erasure, cancel, params, favorite } = await setup();
+    erasure.deleteSharedLinks = jest.fn().mockRejectedValue(new Error('shared links unavailable'));
+    try {
+      await expect(eraseUserData(params, erasure)).rejects.toThrow('shared links unavailable');
+      expect(await count('User', { _id: new mongoose.Types.ObjectId(params.userId) })).toBe(1);
+      await expect(runtime.methods.addToolFavorite(favorite)).rejects.toThrow('erasure');
+      await cancelUserDataDeletion(params, cancel);
+      await runtime.close();
+      const restarted = createFavoriteRuntime(
+        methods,
+        { PG_TEST_URL: options.connectionString },
+        createPostgresFavoriteBackend,
+      );
+      try {
+        await restarted.initialize(config);
+        await expect(restarted.methods.addToolFavorite(favorite)).resolves.toEqual({
+          ok: true,
+          added: true,
+        });
+        expect(await restarted.methods.getToolFavorites(params.userId)).toEqual([
+          { itemType: 'tool', itemId: 'saved' },
+        ]);
+      } finally {
+        await restarted.close();
+      }
+    } finally {
+      await runtime.close();
+    }
+  });
+  it.each(['deleted', 'other-attempt', 'mongo-error'] as const)(
+    'keeps the marker when cancellation cannot prove ownership: %s',
+    async (reason) => {
+      const { runtime, erasure, cancel, params, favorite } = await setup();
+      try {
+        await eraseUserData(params, erasure);
+        if (reason === 'deleted') await methods.deleteUserById(params.userId);
+        if (reason === 'other-attempt')
+          await model('User').updateOne(
+            { _id: new mongoose.Types.ObjectId(params.userId) },
+            { $set: { agentTriggerDeletionStartedAt: new Date(params.startedAt.getTime() + 1) } },
+          );
+        if (reason === 'mongo-error')
+          jest
+            .spyOn(mongoose.models.User.collection, 'findOne')
+            .mockRejectedValueOnce(new Error('Mongo unavailable'));
+        if (reason === 'mongo-error')
+          await expect(cancelUserDataDeletion(params, cancel)).rejects.toThrow('Mongo unavailable');
+        else await cancelUserDataDeletion(params, cancel);
+        if (reason === 'mongo-error')
+          expect(
+            await methods.isAgentTriggerUserDeletionOwner(params.userId, params.startedAt),
+          ).toBe(true);
+        await expect(runtime.methods.addToolFavorite(favorite)).rejects.toThrow('erasure');
+        await runtime.close();
+        const restarted = createFavoriteRuntime(
+          methods,
+          { PG_TEST_URL: options.connectionString },
+          createPostgresFavoriteBackend,
+        );
+        try {
+          await restarted.initialize(config);
+          await expect(restarted.methods.addToolFavorite(favorite)).rejects.toThrow('erasure');
+        } finally {
+          await restarted.close();
+        }
+      } finally {
+        await runtime.close();
+      }
+    },
+  );
+  it('retains Mongo ownership through a PostgreSQL cancellation fault, then retries after restart', async () => {
+    const { runtime, erasure, cancel, params, favorite } = await setup();
+    try {
+      await eraseUserData(params, erasure);
+      await db.query(
+        `CREATE FUNCTION reject_cancel() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'cancel unavailable'; END $$`,
+      );
+      await db.query(
+        'CREATE TRIGGER reject_cancel BEFORE DELETE ON tool_favorite_erasure FOR EACH ROW EXECUTE FUNCTION reject_cancel()',
+      );
+      try {
+        await expect(cancelUserDataDeletion(params, cancel)).rejects.toThrow('cancel unavailable');
+      } finally {
+        await db.query('DROP TRIGGER reject_cancel ON tool_favorite_erasure');
+        await db.query('DROP FUNCTION reject_cancel()');
+      }
+      await expect(runtime.methods.addToolFavorite(favorite)).rejects.toThrow('erasure');
+      expect(await methods.isAgentTriggerUserDeletionOwner(params.userId, params.startedAt)).toBe(
+        true,
+      );
+      await runtime.close();
+      const restarted = createFavoriteRuntime(
+        methods,
+        { PG_TEST_URL: options.connectionString },
+        createPostgresFavoriteBackend,
+      );
+      try {
+        await restarted.initialize(config);
+        await cancelUserDataDeletion(params, { ...methods, ...restarted.methods });
+        expect(await methods.isAgentTriggerUserDeletionOwner(params.userId, params.startedAt)).toBe(
+          false,
+        );
+        await expect(restarted.methods.addToolFavorite(favorite)).resolves.toEqual({
+          ok: true,
+          added: true,
+        });
+      } finally {
+        await restarted.close();
+      }
+    } finally {
+      await runtime.close();
+    }
+  });
+  it('retries Mongo release after PostgreSQL cleanup without losing the durable owner', async () => {
+    const { runtime, erasure, cancel, params, favorite } = await setup();
+    try {
+      await eraseUserData(params, erasure);
+      // Fail the real release write after the ownership read and PostgreSQL cancellation.
+      jest
+        .spyOn(mongoose.models.User.collection, 'updateOne')
+        .mockRejectedValueOnce(new Error('Mongo release unavailable'));
+      await expect(cancelUserDataDeletion(params, cancel)).rejects.toThrow(
+        'Mongo release unavailable',
+      );
+      expect(await methods.isAgentTriggerUserDeletionOwner(params.userId, params.startedAt)).toBe(
+        true,
+      );
+      await expect(runtime.methods.addToolFavorite(favorite)).resolves.toEqual({
+        ok: true,
+        added: true,
+      });
+      await cancelUserDataDeletion(params, cancel);
+      expect(await methods.isAgentTriggerUserDeletionOwner(params.userId, params.startedAt)).toBe(
+        false,
+      );
+    } finally {
+      await runtime.close();
+    }
+  });
+  it('tolerates a lost Mongo release acknowledgement after PostgreSQL cleanup', async () => {
+    const { runtime, erasure, cancel, params, favorite } = await setup();
+    try {
+      await eraseUserData(params, erasure);
+      cancel.cancelAgentTriggerUserDeletion = async (userId, startedAt) => {
+        await methods.cancelAgentTriggerUserDeletion(userId, startedAt, params.deletionAttemptId);
+        throw new Error('release acknowledgement lost');
+      };
+      await expect(cancelUserDataDeletion(params, cancel)).rejects.toThrow(
+        'release acknowledgement lost',
+      );
+      await cancelUserDataDeletion(params, { ...methods, ...runtime.methods });
+      await expect(runtime.methods.addToolFavorite(favorite)).resolves.toEqual({
+        ok: true,
+        added: true,
+      });
+    } finally {
+      await runtime.close();
+    }
+  });
+  it('makes concurrent cancellation idempotent without releasing a successor UUID', async () => {
+    const { runtime, erasure, cancel, params, favorite } = await setup();
+    try {
+      await eraseUserData(params, erasure);
+      const successor = randomUUID();
+      await runtime.methods.deleteUserToolFavorites(params.userId, successor);
+      await Promise.all([
+        cancelUserDataDeletion(params, cancel),
+        cancelUserDataDeletion(params, cancel),
+      ]);
+      await expect(runtime.methods.addToolFavorite(favorite)).rejects.toThrow('erasure');
+      expect(
+        (
+          await db.query('SELECT attempt_id FROM tool_favorite_erasure WHERE user_id=$1', [
+            params.userId,
+          ])
+        ).rows,
+      ).toEqual([{ attempt_id: successor }]);
+    } finally {
+      await runtime.close();
+    }
+  });
+  it('preserves a successor owner and UUID acquired after the ownership proof', async () => {
+    const { runtime, erasure, cancel, params, favorite } = await setup();
+    const successor = randomUUID();
+    const nextStartedAt = new Date(params.startedAt.getTime() + 1);
+    try {
+      await eraseUserData(params, erasure);
+      cancel.isAgentTriggerUserDeletionOwner = async (userId, startedAt) => {
+        const owned = await methods.isAgentTriggerUserDeletionOwner(userId, startedAt);
+        await methods.cancelAgentTriggerUserDeletion(userId, startedAt, params.deletionAttemptId);
+        await methods.beginAgentTriggerUserDeletion(userId, nextStartedAt, successor);
+        await runtime.methods.deleteUserToolFavorites(userId, successor);
+        return owned;
+      };
+      await cancelUserDataDeletion(params, cancel);
+      expect(await methods.isAgentTriggerUserDeletionOwner(params.userId, nextStartedAt)).toBe(
+        true,
+      );
+      await expect(runtime.methods.addToolFavorite(favorite)).rejects.toThrow('erasure');
+      expect(
+        (
+          await db.query('SELECT attempt_id FROM tool_favorite_erasure WHERE user_id=$1', [
+            params.userId,
+          ])
+        ).rows,
+      ).toEqual([{ attempt_id: successor }]);
+    } finally {
+      await runtime.close();
+    }
+  });
+  it('keeps both fences when a final delete is pending or loses its acknowledgement', async () => {
+    const { runtime, erasure, cancel, params, favorite } = await setup();
+    const attempt = createUserDeletionAttempt();
+    let releaseCommit!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      releaseCommit = resolve;
+    });
+    try {
+      await eraseUserData(params, erasure);
+      const committing = attempt.commit(async () => {
+        await gate;
+        await methods.deleteUserById(params.userId, {
+          startedAt: params.startedAt,
+          attemptId: params.deletionAttemptId,
+        });
+        throw new Error('delete acknowledgement lost');
+      });
+      await attempt.cancel(params, cancel);
+      expect(await methods.isAgentTriggerUserDeletionOwner(params.userId, params.startedAt)).toBe(
+        true,
+      );
+      await expect(runtime.methods.addToolFavorite(favorite)).rejects.toThrow('erasure');
+      releaseCommit();
+      await expect(committing).rejects.toThrow('delete acknowledgement lost');
+      await attempt.cancel(params, cancel);
+      await expect(runtime.methods.addToolFavorite(favorite)).rejects.toThrow('erasure');
+    } finally {
+      releaseCommit();
+      await runtime.close();
+    }
+  });
+  it('keeps both fences after a final delete throws without a known outcome', async () => {
+    const { runtime, erasure, cancel, params, favorite } = await setup();
+    const attempt = createUserDeletionAttempt();
+    try {
+      await eraseUserData(params, erasure);
+      await expect(
+        attempt.commit(async () => {
+          throw new Error('delete outcome unknown');
+        }),
+      ).rejects.toThrow('delete outcome unknown');
+      await attempt.cancel(params, cancel);
+      expect(await methods.isAgentTriggerUserDeletionOwner(params.userId, params.startedAt)).toBe(
+        true,
+      );
+      await expect(runtime.methods.addToolFavorite(favorite)).rejects.toThrow('erasure');
+    } finally {
+      await runtime.close();
+    }
+  });
+  it('never cancels a permanent marker when no UUID was supplied', async () => {
+    const { runtime, cancel, params, favorite } = await setup();
+    try {
+      await runtime.methods.deleteUserToolFavorites(params.userId);
+      await cancelUserDataDeletion({ userId: params.userId, startedAt: params.startedAt }, cancel);
+      await expect(runtime.methods.addToolFavorite(favorite)).rejects.toThrow('erasure');
+    } finally {
+      await runtime.close();
+    }
   });
 });

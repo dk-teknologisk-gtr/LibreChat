@@ -9,6 +9,8 @@ const {
   createSkillStorageResolver,
   generateCheckAccess,
   restoreTenantContextFromReq,
+  skillImportMultipartLimits,
+  skillFileMultipartLimits,
 } = require('@librechat/api');
 const { logger } = require('@librechat/data-schemas');
 const {
@@ -53,6 +55,8 @@ const ALLOWED_EXTENSIONS = new Set(['.md', '.zip', '.skill']);
 const MAX_IMPORT_SIZE = 50 * 1024 * 1024; // 50 MB
 
 const memoryStorage = multer.memoryStorage();
+// Browsers send multipart filenames as raw UTF-8, and multer assumes latin1 unless told otherwise.
+const defParamCharset = 'utf8';
 
 function getSkillImportSizeLimit(req) {
   const fileConfig = mergeFileConfig(req.config?.fileConfig);
@@ -72,15 +76,16 @@ const skillImportFilter = (_req, file, cb) => {
 const skillUpload = (req, res, next) =>
   multer({
     storage: memoryStorage,
+    defParamCharset,
     fileFilter: skillImportFilter,
-    limits: { fileSize: getSkillImportSizeLimit(req) },
+    limits: skillImportMultipartLimits(getSkillImportSizeLimit(req)),
   }).single('file')(req, res, next);
 
 // Per-file upload (for adding individual files to an existing skill)
-const MAX_SINGLE_FILE_SIZE = 10 * 1024 * 1024; // 10 MB
 const singleFileUpload = multer({
   storage: memoryStorage,
-  limits: { fileSize: MAX_SINGLE_FILE_SIZE },
+  defParamCharset,
+  limits: skillFileMultipartLimits(),
 });
 
 // ---------------------------------------------------------------------------
@@ -204,6 +209,42 @@ router.get(
   '/:id/files',
   canAccessSkillResource({ requiredPermission: PermissionBits.VIEW }),
   handlers.listFiles,
+);
+
+// Revisions belong to the skill's author: the handlers answer anyone else as for a missing skill
+// (`canManageSkills` must not grant them). The author still needs live access, so an author whose
+// grant was removed loses them like the skill itself.
+const canViewSkill = canAccessSkillResource({ requiredPermission: PermissionBits.VIEW });
+const canEditSkill = canAccessSkillResource({ requiredPermission: PermissionBits.EDIT });
+router.get('/:id/revisions', canViewSkill, handlers.listRevisions);
+router.get('/:id/revisions/:revisionId', canViewSkill, handlers.getRevision);
+router.post(
+  '/:id/revisions/:revisionId/restore',
+  checkSkillCreate,
+  canEditSkill,
+  handlers.restoreRevision,
+);
+router.delete(
+  '/:id/revisions/:revisionId',
+  checkSkillCreate,
+  canEditSkill,
+  handlers.deleteRevision,
+);
+
+// Suggestions are edits an agent queued in automatic mode; they are the author's like revisions.
+router.get('/:id/suggestions', canViewSkill, handlers.listSuggestions);
+router.get('/:id/suggestions/:suggestionId', canViewSkill, handlers.getSuggestion);
+router.post(
+  '/:id/suggestions/:suggestionId/approve',
+  checkSkillCreate,
+  canEditSkill,
+  handlers.approveSuggestion,
+);
+router.delete(
+  '/:id/suggestions/:suggestionId',
+  checkSkillCreate,
+  canEditSkill,
+  handlers.dismissSuggestion,
 );
 
 // Legacy upload and revision-checked editing. Older servers have no POST wildcard route.

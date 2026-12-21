@@ -5,6 +5,8 @@ const {
   isEnabled,
   expandCustomEndpoint,
   createAppConfigService,
+  applySlackWorkspaceEnvironment,
+  applyLogoEnvironment,
   applyLoadedConfig,
   clearMcpConfigCache,
   createCodeEnvironmentRegistry,
@@ -48,10 +50,16 @@ const loadBaseConfig = async (mode) => {
     adminIncluded: config.includedTools,
     directory: paths.structuredTools,
   });
-  return AppService({ config, paths, systemTools, expandCustomEndpoint });
+  return AppService({
+    config: applyLogoEnvironment(applySlackWorkspaceEnvironment(config, process.env), process.env),
+    paths,
+    systemTools,
+    expandCustomEndpoint,
+  });
 };
 
 const appConfigService = createAppConfigService({
+  updateUsageCoverage: db.updateUsageCoverage,
   loadBaseConfig,
   onBaseConfigPublished: applyLoadedConfig,
   setCachedTools,
@@ -77,6 +85,7 @@ const appConfigService = createAppConfigService({
   },
 });
 const {
+  attachAuditPolicy,
   getAppConfig,
   resolveConfigLayers,
   clearAppConfigCache,
@@ -88,6 +97,7 @@ const {
 
 // Config owns the reader; models never import this module to obtain it.
 db.initializeMessageBudget(getAppConfig);
+db.initializeChannelStorageConfig(getAppConfig);
 
 /**
  * Admin config writes clear the per-principal override caches, the MCP config-source servers
@@ -130,6 +140,7 @@ function reloadConfigCaches(tenantId) {
 }
 
 module.exports = {
+  attachAuditPolicy,
   getAppConfig,
   resolveConfigLayers,
   overrideCacheTtl,

@@ -1,9 +1,7 @@
-export { default as useAdaptiveSSE } from './adaptive';
 export { default as useResumableSSE } from './resumable';
 export { StreamHostProvider, useStreamHost } from './host';
 export { useStepHandler } from './step';
-export { useUsageHandler } from './usage';
-export { useContentHandler } from './content';
+export { useUsageHandler, toResumableUsage } from './usage';
 export { settleFinishedRun } from './resume/finished';
 export { useResumeAnnouncements } from './resume/announcements';
 export { useOwedSuccessor, ACTIVE_JOBS_SUCCESSOR_GRACE_MS } from './resume/successor';
@@ -19,7 +17,6 @@ export {
   messageAttachmentsMapAtom,
   conversationAttachmentsFamily,
 } from './atoms';
-export type { ContentHandlers } from './content';
 export type { AttachmentHandler } from './attachments';
 export type { UsageHandlers } from './usage';
 export type { StepHandlers } from './step';
@@ -33,4 +30,24 @@ export type {
   ResumeStatusQuery,
   ResumableServices,
   ResumableStreamParams,
+  ParentSubagentIndexQuery,
 } from './host';
+export type {
+  ReplyStamp,
+  DraftServices,
+  EventServices,
+  FileServices,
+  ArtifactServices,
+  TitleServices,
+  FocusServices,
+  TemplateRequest,
+  TemplateServices,
+  ConvoTitleRequest,
+  NavigationServices,
+  EventServicesParams,
+  ConversationCacheServices,
+} from './services';
+export { useEventHandlers } from './events/handlers';
+export type { EventHandlers } from './events/handlers';
+export type { EventHandlerParams } from './events/context';
+export type { TSyncData, TTitleEvent } from './events/opening';

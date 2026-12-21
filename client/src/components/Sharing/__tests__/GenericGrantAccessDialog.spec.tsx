@@ -6,14 +6,18 @@ import GenericGrantAccessDialog from '../GenericGrantAccessDialog';
 import translationEn from '~/locales/en/translation.json';
 
 const mockShowToast = jest.fn();
+const mockLocalize = jest.fn((key: string) => key);
 const mockRefetchPermissions = jest.fn();
 const mockUseResourcePermissionState = jest.fn();
-const mockUseAuthContext = jest.fn(() => ({ user: { role: 'ADMIN' } }));
-const mockUsePeoplePickerPermissions = jest.fn(() => ({
-  hasPeoplePickerAccess: true,
-  peoplePickerTypeFilter: '' as string | null,
-}));
-const mockUseCanSharePublic = jest.fn(() => true);
+const mockUseAuthContext = jest.fn(() => ({ user: { id: 'me', role: 'ADMIN' } }));
+const allScopes = () => ({
+  scoped: true,
+  types: ['user', 'group', 'role'],
+  everyone: true,
+  filter: null,
+  canGrant: () => true,
+});
+const mockUseShareScopes = jest.fn(allScopes);
 
 const config = {
   defaultViewerRoleId: 'viewer',
@@ -43,10 +47,9 @@ const baseState = (overrides: Record<string, unknown> = {}) => ({
 
 jest.mock('~/hooks', () => ({
   useAuthContext: () => mockUseAuthContext(),
-  useLocalize: () => (key: string) => key,
+  useLocalize: () => mockLocalize,
   useResourcePermissionState: () => mockUseResourcePermissionState(),
-  usePeoplePickerPermissions: () => mockUsePeoplePickerPermissions(),
-  useCanSharePublic: () => mockUseCanSharePublic(),
+  useShareScopes: () => mockUseShareScopes(),
   useCopyToClipboard: () => jest.fn(),
 }));
 
@@ -59,39 +62,41 @@ jest.mock('../PeoplePicker/UnifiedPeopleSearch', () => ({
   __esModule: true,
   default: () => <div data-testid="unified-people-search" />,
 }));
-jest.mock('../PeoplePickerAdminSettings', () => ({
-  __esModule: true,
-  default: () => <div data-testid="admin-settings" />,
-}));
 jest.mock('../PublicSharingToggle', () => ({
   __esModule: true,
   default: () => <div data-testid="public-toggle" />,
 }));
 jest.mock('../PeoplePicker', () => ({
   __esModule: true,
-  SelectedPrincipalsList: () => <div data-testid="principals-list" />,
+  SelectedPrincipalsList: ({ principles }: { principles: Array<{ name?: string }> }) => (
+    <ul data-testid="principals-list">
+      {principles.map((principal) => (
+        <li key={principal.name}>{principal.name}</li>
+      ))}
+    </ul>
+  ),
 }));
 
-const renderDialog = () =>
+const renderDialog = (
+  onGrantAccess?: React.ComponentProps<typeof GenericGrantAccessDialog>['onGrantAccess'],
+) =>
   render(
     <GenericGrantAccessDialog
       resourceDbId="agent-db-1"
       resourceId="agent-1"
       resourceName="Test Agent"
       resourceType={ResourceType.AGENT}
+      onGrantAccess={onGrantAccess}
     />,
   );
 
 describe('GenericGrantAccessDialog - permissions load failure', () => {
   beforeEach(() => {
+    mockLocalize.mockReset().mockImplementation((key: string) => key);
     mockUseResourcePermissionState.mockReset();
     mockRefetchPermissions.mockReset();
-    mockUseAuthContext.mockReturnValue({ user: { role: 'ADMIN' } });
-    mockUsePeoplePickerPermissions.mockReturnValue({
-      hasPeoplePickerAccess: true,
-      peoplePickerTypeFilter: '',
-    });
-    mockUseCanSharePublic.mockReturnValue(true);
+    mockUseAuthContext.mockReturnValue({ user: { id: 'me', role: 'ADMIN' } });
+    mockUseShareScopes.mockImplementation(allScopes);
   });
 
   it('renders a compact alert button (not the share trigger, not raw text) when permissions fail to load', () => {
@@ -146,42 +151,125 @@ describe('GenericGrantAccessDialog - permissions load failure', () => {
     ).not.toBeInTheDocument();
 
     fireEvent.click(screen.getByRole('button', { name: 'com_ui_share_var' }));
-    const dialog = screen.getByRole('dialog');
 
-    expect(dialog).toHaveClass('max-w-5xl', 'overflow-hidden', 'p-0');
-    expect(
-      screen.getByRole('heading', { level: 3, name: 'com_ui_user_group_permissions' }),
-    ).toBeInTheDocument();
-    expect(screen.getByText('com_ui_share_access_description')).toHaveClass('sr-only');
-    expect(screen.getByTestId('unified-people-search').closest('section')).toHaveClass('w-full');
-    expect(screen.getByTestId('public-toggle').parentElement).toHaveClass('border-t');
-    expect(screen.getByTestId('admin-settings')).toBeInTheDocument();
-    expect(dialog.firstElementChild).not.toHaveClass('border-b');
-    const saveButton = screen.getByRole('button', { name: 'com_ui_save' });
-    const footer = saveButton.parentElement;
-    expect(footer).toHaveClass('bg-transparent');
-    expect(footer).not.toHaveClass('border-t');
-    expect(saveButton).toHaveClass('sm:w-auto');
-    expect(saveButton).not.toHaveClass('min-w-[8.75rem]');
-    expect(screen.queryByRole('button', { name: 'com_ui_cancel' })).not.toBeInTheDocument();
+    expect(screen.getByTestId('unified-people-search')).toBeInTheDocument();
+    expect(screen.getByText('com_ui_share_only_you')).toBeInTheDocument();
+    expect(screen.getByTestId('public-toggle')).toBeInTheDocument();
+  });
+
+  it('hides the signed-in user only while their grant is the only ownership path', () => {
+    const owner = { type: 'user', id: 'me', name: 'Me', accessRoleId: 'owner' };
+    const dustin = { type: 'user', id: 'u-2', name: 'Dustin Healy', accessRoleId: 'viewer' };
+    mockUseResourcePermissionState.mockReturnValue(
+      baseState({
+        permissionsData: { principals: [owner], public: false },
+        currentShares: [owner],
+      }),
+    );
+
+    const view = renderDialog();
+    fireEvent.click(screen.getByRole('button', { name: 'com_ui_share_var' }));
+    expect(screen.getByText('com_ui_share_only_you')).toBeInTheDocument();
+    expect(screen.queryByText('Me')).not.toBeInTheDocument();
+
+    mockUseResourcePermissionState.mockReturnValue(
+      baseState({
+        permissionsData: { principals: [owner, dustin], public: false },
+        currentShares: [owner, dustin],
+      }),
+    );
+    view.rerender(
+      <GenericGrantAccessDialog
+        resourceDbId="agent-db-1"
+        resourceId="agent-1"
+        resourceName="Test Agent"
+        resourceType={ResourceType.AGENT}
+      />,
+    );
+    expect(screen.getByText('Dustin Healy')).toBeInTheDocument();
+    expect(screen.queryByText('Me')).not.toBeInTheDocument();
+
+    const heir = { ...dustin, accessRoleId: 'owner' };
+    mockUseResourcePermissionState.mockReturnValue(
+      baseState({
+        permissionsData: { principals: [owner, heir], public: false },
+        currentShares: [owner, heir],
+      }),
+    );
+    view.rerender(
+      <GenericGrantAccessDialog
+        resourceDbId="agent-db-1"
+        resourceId="agent-1"
+        resourceName="Test Agent"
+        resourceType={ResourceType.AGENT}
+      />,
+    );
+    expect(screen.getByText('Me')).toBeInTheDocument();
+
+    mockUseResourcePermissionState.mockReturnValue(
+      baseState({
+        permissionsData: { principals: [owner], public: true },
+        currentShares: [owner],
+        isPublic: true,
+        publicRole: 'owner',
+      }),
+    );
+    view.rerender(
+      <GenericGrantAccessDialog
+        resourceDbId="agent-db-1"
+        resourceId="agent-1"
+        resourceName="Test Agent"
+        resourceType={ResourceType.AGENT}
+      />,
+    );
+    expect(screen.getByText('Me')).toBeInTheDocument();
+
+    const demoted = { ...owner, accessRoleId: 'viewer' };
+    mockUseResourcePermissionState.mockReturnValue(
+      baseState({ permissionsData: { principals: [demoted], public: false }, currentShares: [] }),
+    );
+    view.rerender(
+      <GenericGrantAccessDialog
+        resourceDbId="agent-db-1"
+        resourceId="agent-1"
+        resourceName="Test Agent"
+        resourceType={ResourceType.AGENT}
+      />,
+    );
+    expect(screen.getByText('Me')).toBeInTheDocument();
   });
 
   it('lets an admin manage agent principals without people picker or public sharing permissions', () => {
     mockUseResourcePermissionState.mockReturnValue(baseState());
-    mockUsePeoplePickerPermissions.mockReturnValue({
-      hasPeoplePickerAccess: false,
-      peoplePickerTypeFilter: null,
-    });
-    mockUseCanSharePublic.mockReturnValue(false);
+    mockUseShareScopes.mockReturnValue({ ...allScopes(), types: [], everyone: false });
 
     renderDialog();
     fireEvent.click(screen.getByRole('button', { name: 'com_ui_share_var' }));
 
     expect(screen.getByTestId('unified-people-search')).toBeInTheDocument();
-    expect(
-      screen.getByRole('heading', { level: 3, name: 'com_ui_user_group_permissions' }),
-    ).toBeInTheDocument();
     expect(screen.queryByTestId('public-toggle')).not.toBeInTheDocument();
+  });
+
+  it('keeps existing grants visible without search when only everyone sharing is enabled', () => {
+    mockUseAuthContext.mockReturnValue({ user: { id: 'me', role: 'USER' } });
+    const grant = { type: 'group', id: 'group-1', name: 'Team', accessRoleId: 'viewer' };
+    mockUseResourcePermissionState.mockReturnValue(
+      baseState({
+        permissionsData: { principals: [grant], public: true },
+        currentShares: [grant],
+        isPublic: true,
+        currentIsPublic: true,
+      }),
+    );
+    mockUseShareScopes.mockReturnValue({ ...allScopes(), types: [], canGrant: () => false });
+
+    renderDialog();
+    fireEvent.click(screen.getByRole('button', { name: 'com_ui_share_var' }));
+
+    expect(screen.queryByRole('status')).not.toBeInTheDocument();
+    expect(screen.getByText('Team')).toBeInTheDocument();
+    expect(screen.getByTestId('public-toggle')).toBeInTheDocument();
+    expect(screen.queryByTestId('unified-people-search')).not.toBeInTheDocument();
   });
 
   it('discards the draft through the shared close path', () => {
@@ -202,9 +290,17 @@ describe('GenericGrantAccessDialog - permissions load failure', () => {
     ['RESOURCE_PERMISSIONS_BUSY', 'com_ui_permissions_busy'],
     ['RESOURCE_PERMISSIONS_UNAVAILABLE', 'com_ui_permissions_unavailable'],
     ['PERMISSION_AUDIT_UNAVAILABLE', 'com_ui_permissions_audit_unavailable'],
+    ['PRINCIPAL_PREPARATION_FAILED', 'com_ui_permissions_principal_preparation_failed'],
+    ['DIRECTORY_VERIFICATION_UNAVAILABLE', 'com_ui_permissions_directory_verification_unavailable'],
     ['SOMETHING_ELSE', 'com_ui_permissions_failed_update'],
   ])('shows the localized message for the %s failure code on save', async (code, key) => {
-    const mutateAsync = jest.fn().mockRejectedValue({ response: { data: { code } } });
+    const diagnostic = 'Internal database or directory provider diagnostic';
+    const mutateAsync = jest.fn().mockRejectedValue({
+      message: diagnostic,
+      response: { data: { code, message: diagnostic, details: diagnostic } },
+    });
+    const onGrantAccess = jest.fn();
+    mockLocalize.mockImplementation((key) => (translationEn as Record<string, string>)[key] ?? key);
     mockUseResourcePermissionState.mockReturnValue(
       baseState({
         isPublic: true,
@@ -215,13 +311,18 @@ describe('GenericGrantAccessDialog - permissions load failure', () => {
     mockShowToast.mockClear();
     jest.spyOn(console, 'error').mockImplementation(() => undefined);
 
-    renderDialog();
-    fireEvent.click(screen.getByRole('button', { name: 'com_ui_share_var' }));
-    fireEvent.click(screen.getByRole('button', { name: 'com_ui_save' }));
+    renderDialog(onGrantAccess);
+    fireEvent.click(screen.getByRole('button', { name: translationEn.com_ui_share_var }));
+    fireEvent.click(screen.getByRole('button', { name: translationEn.com_ui_save }));
 
-    await waitFor(() =>
-      expect(mockShowToast).toHaveBeenCalledWith({ message: key, status: 'error' }),
-    );
-    expect((translationEn as Record<string, string>)[key]).toEqual(expect.any(String));
+    const message = (translationEn as Record<string, string>)[key];
+    await waitFor(() => expect(mockShowToast).toHaveBeenCalledWith({ message, status: 'error' }));
+    expect(message).toEqual(expect.any(String));
+    expect(message).not.toContain(diagnostic);
+    expect(mockLocalize).toHaveBeenCalledWith(key);
+    expect(mockShowToast).toHaveBeenCalledTimes(1);
+    expect(onGrantAccess).not.toHaveBeenCalled();
+    expect(screen.getByRole('dialog')).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: translationEn.com_ui_save })).toBeEnabled();
   });
 });

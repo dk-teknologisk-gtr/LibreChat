@@ -1,4 +1,5 @@
 import { createToolPolicyHook } from '@librechat/agents';
+import { isSensitiveEnvVar } from 'librechat-data-provider';
 import { digestMCPAuthorityValue, logger } from '@librechat/data-schemas';
 import type {
   AgentToolOptions,
@@ -21,6 +22,7 @@ import { requiresEphemeralUserConnection } from '~/mcp/utils';
 import { projectMCPApprovalAuthority } from '~/mcp/approval';
 import { getToolApprovalAuthKind } from '~/tools/approval';
 import { mapToolApprovalPolicy } from './policy';
+import { isPluginSourced } from '~/utils/env';
 
 export interface AgentApprovalDefinition {
   name: string;
@@ -35,19 +37,64 @@ export interface AgentApprovalSource {
   toolDefinitions?: AgentApprovalDefinition[];
 }
 
-/** A changed connection, raw schema, mode or revision requires fresh consent. */
+const USER_PLACEHOLDER = /\{\{[^{}]+\}\}/;
+const ENV_REFERENCE = /\$\{([^{}]+)\}/g;
+const hasOwn = Object.prototype.hasOwnProperty;
+
+/**
+ * A changed connection, raw schema, mode or revision requires fresh consent. `env` is the
+ * source `${NAME}` references resolve against; it defaults to `process.env` because that is
+ * what processMCPEnv expands when the connection is made, and the two must agree.
+ */
 export function buildMCPToolApprovalBinding(
   serverName: string,
   config: ParsedServerConfig | undefined,
+  env: Readonly<Record<string, string | undefined>> = process.env,
 ): string | undefined {
   if (config) config = projectMCPApprovalAuthority(config);
-  if (
-    !config ||
-    requiresEphemeralUserConnection(config) ||
-    /\{\{[^{}]+\}\}|\$\{[^{}]+\}/.test(JSON.stringify(config))
-  )
-    return undefined;
-  return digestMCPAuthorityValue({ serverName, config });
+  if (!config || requiresEphemeralUserConnection(config)) return undefined;
+  const serialized = JSON.stringify(config);
+  if (USER_PLACEHOLDER.test(serialized)) return undefined;
+  const names = [...new Set(Array.from(serialized.matchAll(ENV_REFERENCE), (m) => m[1]))];
+  if (names.length === 0) return digestMCPAuthorityValue({ serverName, config });
+  /** processMCPEnv leaves `${NAME}` literal for these tiers, so the environment is not the authority. */
+  if (isPluginSourced(config) || config.dbId) return undefined;
+  const resolved = resolveApprovalEnv(names, env);
+  if (!resolved || expandsToUserPlaceholder(config, resolved)) return undefined;
+  return digestMCPAuthorityValue({ serverName, config, env: resolved });
+}
+
+/**
+ * Deployment `${NAME}` references are static, so their resolved values pin the connection:
+ * a rotated secret or changed URL yields a new binding. Unset, empty or sensitive names cannot
+ * be pinned.
+ */
+function resolveApprovalEnv(
+  names: string[],
+  env: Readonly<Record<string, string | undefined>>,
+): Record<string, string> | undefined {
+  /** Prototype-free, so names such as `__proto__` stay own entries the digest can see. */
+  const resolved: Record<string, string> = Object.create(null);
+  for (const name of names.sort()) {
+    const value = hasOwn.call(env, name) ? env[name] : undefined;
+    if (typeof value !== 'string' || !value || isSensitiveEnvVar(name)) return undefined;
+    resolved[name] = value;
+  }
+  return resolved;
+}
+
+/**
+ * processMCPEnv expands each string value's env references before substituting `{{...}}` user
+ * values, so a placeholder can appear only once a value is expanded, whether it came whole from
+ * the environment or was split between the template and an env value.
+ */
+function expandsToUserPlaceholder(value: unknown, env: Readonly<Record<string, string>>): boolean {
+  if (typeof value === 'string')
+    return USER_PLACEHOLDER.test(
+      value.replace(ENV_REFERENCE, (ref, name) => (hasOwn.call(env, name) ? env[name] : ref)),
+    );
+  if (value === null || typeof value !== 'object') return false;
+  return Object.values(value).some((child) => expandsToUserPlaceholder(child, env));
 }
 
 export function attachMCPToolApprovalBindings(
@@ -236,15 +283,14 @@ export function createAgentToolApprovalSession({
 
   const policyChecks = new Map<string, { agentId: string; toolName: string }>();
   const dispositions = new Map<string, boolean>();
-  const transportWitnesses = new Map<
-    symbol,
-    {
-      consent?: ToolApprovalGrantBinding;
-      automatic: boolean;
-      reviewOnly?: boolean;
-      oneTimeFallback?: boolean;
-    }
-  >();
+  type TransportWitness = {
+    consent?: ToolApprovalGrantBinding;
+    automatic?: boolean;
+    reviewOnly?: boolean;
+    oneTimeFallback?: boolean;
+    remembered?: boolean;
+  };
+  const transportWitnesses = new Map<symbol, TransportWitness>();
   const retireCall = (key: string, ownership?: symbol, keepTransport = false): void => {
     const proposal = proposals.get(key);
     if (ownership && proposal?.ownership !== ownership) return;
@@ -427,21 +473,14 @@ export function createAgentToolApprovalSession({
         throw new Error('Tool approval invocation ownership changed. Request approval again.');
       }
       invocation.ownership = proposal.ownership;
-      const pinTransport = (
-        consent?: ToolApprovalGrantBinding,
-        automatic = false,
-        reviewOnly = false,
-        oneTimeFallback = false,
-      ) => {
+      const pinTransport = (witness: TransportWitness) => {
         if (proposals.get(key)?.ownership !== invocation.ownership) {
           throw new Error('Tool approval invocation ownership changed. Request approval again.');
         }
         proposal.dispatched = true;
         transportWitnesses.set(proposal.ownership, {
-          consent: consent && { ...consent },
-          automatic,
-          reviewOnly,
-          oneTimeFallback,
+          ...witness,
+          consent: witness.consent && { ...witness.consent },
         });
       };
       policyChecks.delete(key);
@@ -467,7 +506,7 @@ export function createAgentToolApprovalSession({
         throw new Error('The advertised MCP tool or connection changed. Retry the run.');
       }
       const baseline = policy
-        ? await createToolPolicyHook(mapToolApprovalPolicy(policy()) ?? {})(
+        ? await createToolPolicyHook(mapToolApprovalPolicy(policy(), tool.name) ?? {})(
             {
               hook_event_name: 'PreToolUse',
               runId: '',
@@ -485,7 +524,7 @@ export function createAgentToolApprovalSession({
         baseline?.decision !== 'ask' &&
         !reviewedBindings.has(key)
       ) {
-        pinTransport(undefined, true);
+        pinTransport({ automatic: true });
         return;
       }
       const consent = calls.get(key);
@@ -530,7 +569,7 @@ export function createAgentToolApprovalSession({
         const reviewTarget = owner && scope && resolveToolReviewBinding(owner, tool.name, scope);
         if (callId && reviewTarget && calls.has(key) && permittedDecisions.has(key)) {
           permittedDecisions.delete(key);
-          pinTransport(consent ?? undefined, false, reviewOnly, oneTimeFallback);
+          pinTransport({ consent: consent ?? undefined, reviewOnly, oneTimeFallback });
           return;
         }
         throw new Error('Tool approval is required. Run this tool in the foreground for review.');
@@ -549,17 +588,17 @@ export function createAgentToolApprovalSession({
           approvedDecisions.has(key)
         )
           executed.add(key);
-        pinTransport(consent ?? undefined, false, reviewOnly, oneTimeFallback);
+        pinTransport({ consent: consent ?? undefined, reviewOnly, oneTimeFallback });
         return;
       }
       if (expected.scope === 'once' || baseline?.decision === 'ask') {
         throw new Error('Tool approval is required. Run this tool in the foreground for review.');
       }
-      if (!current?.approved || !storage) {
+      if (!current?.approved || current.revocation !== consent?.revocation || !storage) {
         ready.delete(key);
         throw new Error('Tool approval is required or was revoked. Request approval again.');
       }
-      pinTransport(consent ?? undefined);
+      pinTransport({ consent: consent ?? undefined, remembered: true });
     },
     async validateTransport(serverName, oauthEpoch, invocation, checkStorage) {
       const witness = invocation.ownership && transportWitnesses.get(invocation.ownership);
@@ -616,6 +655,12 @@ export function createAgentToolApprovalSession({
           throw new Error(
             'The approved MCP OAuth authorization changed before transport retry. Request approval again.',
           );
+        }
+        if (
+          witness.remembered &&
+          (!current.approved || current.revocation !== consent.revocation)
+        ) {
+          throw new Error('The remembered MCP approval was revoked before transport retry.');
         }
       }
     },

@@ -8,12 +8,16 @@ const {
   loadAddedAgent: loadAddedAgentFn,
   hasEntityEmbeddings,
 } = require('@librechat/api');
-const { isEphemeralAgentId } = require('librechat-data-provider');
+const {
+  isEphemeralAgentId,
+  resolveSpecUserToggle,
+  resolveSpecSkillsEnabled,
+} = require('librechat-data-provider');
 const { filterFilesByAgentAccess } = require('~/server/services/Files/permissions');
 const { getMCPServerTools } = require('~/server/services/Config');
 const { getAccessibleMcpServerNames, getAccessibleMCPServers } = require('~/server/services/MCP');
 const { isFatalAgentInitializationError } = require('~/server/services/ToolService');
-const { getSkillDbMethods, canAuthorSkillFiles } = require('./skillDeps');
+const { getSkillDbMethods, canAuthorSkillFiles, getSkillToolDeps } = require('./skillDeps');
 const db = require('~/models');
 
 const loadAddedAgent = (params) =>
@@ -39,10 +43,9 @@ const loadAddedAgent = (params) =>
  *
  * @param {Object} params
  * @param {import('express').Request} params.req
- * @param {import('express').Response} params.res
  * @param {Object} params.endpointOption - The endpoint option containing addedConvo
- * @param {Object} params.modelsConfig - The models configuration
- * @param {Function} params.logViolation - Function to log violations
+ * @param {Function} params.getEndpointModels - Loads the model catalog entry for an endpoint
+ * @param {import('@librechat/api').ReportViolation} [params.reportViolation] - Records a violation against the caller
  * @param {Function} params.loadTools - Function to load agent tools
  * @param {Array} params.requestFiles - Request files
  * @param {string} params.conversationId - The conversation ID
@@ -76,10 +79,9 @@ const loadAddedAgent = (params) =>
  */
 const processAddedConvo = async ({
   req,
-  res,
   endpointOption,
-  modelsConfig,
-  logViolation,
+  getEndpointModels,
+  reportViolation,
   loadTools,
   requestFiles,
   conversationId,
@@ -101,6 +103,7 @@ const processAddedConvo = async ({
   fileSearchAvailable,
   resolveLinkedInstructions,
   recordLinkedPromptUsage,
+  turnUsage,
   backgroundToolsAvailable,
   toolIntentsAvailable,
   statefulSessionsAvailable,
@@ -126,10 +129,9 @@ const processAddedConvo = async ({
     }
 
     const addedValidation = await validateAgentModel({
-      req,
-      res,
-      modelsConfig,
-      logViolation,
+      config: req.config,
+      getEndpointModels,
+      reportViolation,
       agent: addedAgent,
     });
 
@@ -151,10 +153,17 @@ const processAddedConvo = async ({
       selectedModelSpec &&
       Object.hasOwn(selectedModelSpec, 'skills')
     ) {
-      if (selectedModelSpec.skills === true) {
-        addedAgent.skills_enabled = true;
-        delete addedAgent.skills;
-      } else if (selectedModelSpec.skills === false) {
+      /** Mirrors the primary agent: the spec's `skills` config is a default the
+       *  added conversation's own toggle overrides (`false` stays a hard opt-out). */
+      const specSkillsEnabled = resolveSpecSkillsEnabled(
+        resolveSpecUserToggle(
+          addedConvo.ephemeralAgent?.skills ?? req.body?.ephemeralAgent?.skills,
+          selectedModelSpec,
+          'skills',
+        ),
+        selectedModelSpec.skills,
+      );
+      if (!specSkillsEnabled) {
         addedAgent.skills_enabled = false;
         addedAgent.skills = [];
       } else if (Array.isArray(selectedModelSpec.skills)) {
@@ -166,6 +175,9 @@ const processAddedConvo = async ({
         });
         addedAgent.skills_enabled = true;
         addedAgent.skills = resolvedSkillIds.map((id) => id.toString());
+      } else {
+        addedAgent.skills_enabled = true;
+        delete addedAgent.skills;
       }
     }
 
@@ -185,7 +197,6 @@ const processAddedConvo = async ({
     const addedConfig = await initializeAgent(
       {
         req,
-        res,
         loadTools,
         requestFiles,
         conversationId,
@@ -193,6 +204,7 @@ const processAddedConvo = async ({
         requestBody,
         agent: addedAgent,
         endpointOption,
+        modelSpec: selectedModelSpec,
         allowedProviders,
         accessibleSkillIds: scopedSkillIds,
         skillAuthoringAvailable: canAuthorSkillFiles({
@@ -222,13 +234,16 @@ const processAddedConvo = async ({
         getUserKey: db.getUserKey,
         getMessages: db.getMessages,
         getConvoFiles: db.getConvoFiles,
+        getConvoExcludedFiles: db.getConvoExcludedFiles,
         getAccessibleMcpServerNames,
-        updateFilesUsage: db.updateFilesUsage,
+        turnUsage,
+        recordFilesUsage: db.recordFilesUsage,
         getUserCodeFiles: db.getUserCodeFiles,
         getUserKeyValues: db.getUserKeyValues,
         getToolFilesByIds: db.getToolFilesByIds,
         getCodeGeneratedFiles: db.getCodeGeneratedFiles,
         filterFilesByAgentAccess,
+        uploadRegistry: getSkillToolDeps?.()?.uploadRegistry,
         listSkillsByAccess: skillDbMethods.listSkillsByAccess,
         listAlwaysApplySkills: skillDbMethods.listAlwaysApplySkills,
         getSkillByName: skillDbMethods.getSkillByName,

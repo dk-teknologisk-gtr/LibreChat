@@ -6,6 +6,7 @@ import type {
 } from 'librechat-data-provider';
 import type { Document, Types } from 'mongoose';
 import type { ICompactionSemanticIndexProjection } from './compaction';
+import type { ManagedLane } from '~/methods/restoreAdmission';
 
 export const MAX_AGENT_EVENT_ACTOR_SKILLS = 64;
 export const MAX_AGENT_EVENT_ACTOR_DISCOVERED_TOOLS = 128;
@@ -20,6 +21,13 @@ export const MAX_AGENT_EVENT_ACTOR_ENCODING_LENGTH = 128;
  * the summary instead of rebuilding from durable history.
  */
 export const AGENT_EVENT_ACTOR_SUMMARY_VERSION = 1;
+/** How many files one conversation can leave out; keeps the list a bounded part of the document. */
+export const MAX_EXCLUDED_FILES = 500;
+
+/** The conversation's left-out files after a change, or why the change was not made. */
+export type FileExclusionResult =
+  | { ok: true; value: string[] }
+  | { ok: false; error: { code: 'not_found' | 'limit_exceeded' } };
 
 /** Branch and head commit the conversation's code lane last reported; null when it has none. */
 export interface IConversationLaneGit {
@@ -259,8 +267,34 @@ export interface ISubagentThreadReservation {
   created: boolean;
 }
 
+export interface PlaygroundPublication {
+  operation: string;
+  owner: string;
+  until: Date;
+  published: boolean;
+}
+
 // @ts-ignore
 export interface IConversation extends Document {
+  sessionStarted?: boolean;
+  chatWriteReservations?: string[];
+  chatPublishedTickets?: string[];
+  chatMembershipRevision?: number;
+  generationWriteEpoch?: number;
+  playgroundSequence?: number;
+  playgroundPublication?: PlaygroundPublication;
+  playgroundReceipt?: {
+    digest?: string;
+    requestId: string;
+    messageId: string;
+    target: string;
+    action: string;
+    base: string | null;
+  };
+  fixedScheduleHold?: string;
+  fixedScheduleClaim?: string;
+  messageHistoryRevision?: string;
+  messageDeletionInProgress?: string;
   conversationId: string;
   title?: string;
   titleSetByUser?: boolean;
@@ -297,6 +331,8 @@ export interface IConversation extends Document {
   imageDetail?: string;
   agent_id?: string;
   codeApprovalMode?: CodeApprovalMode;
+  /** When the owner last chose `codeApprovalMode` outside a turn; server-written only. */
+  codeApprovalModeChangedAt?: Date;
   /** Private fence advanced when an admitted generation reads its decision. */
   codeEnvironmentRevision?: number;
   codeEnvironmentMode?: CodeEnvironmentMode;
@@ -309,6 +345,11 @@ export interface IConversation extends Document {
   laneGitSeq?: number;
   /** Moves and detaches of the workspace; fences lane reports from an earlier attachment. */
   codeAttachmentEpoch?: number;
+  /** Private state used only by the opt-in managed restore binding contract. */
+  codeRestoredLane?: ManagedLane & { environmentId: string };
+  codeRestoreGrant?: { token: string; fingerprint: string };
+  codeRunGrant?: { token: string; fingerprint: string };
+  codeRestoreCommit?: string;
   /** Immutable primary persisted-agent attribution for Insights. */
   initial_agent_id?: string | null;
   subagentThread?: TSubagentThreadLineage;
@@ -328,7 +369,6 @@ export interface IConversation extends Document {
   agentEventActorLegacyTurn?: IAgentEventActorLegacyTurn;
   /** Private current suspended invocation; see {@link IAgentEventActorSuspension}. */
   agentEventActorSuspension?: IAgentEventActorSuspension;
-  assistant_id?: string;
   instructions?: string;
   stop?: string[];
   isArchived?: boolean;
@@ -360,6 +400,12 @@ export interface IConversation extends Document {
   fileTokenLimit?: number;
   // Additional fields
   files?: string[];
+  /** Files of this conversation that later turns leave out: not sent to the model again and
+   *  not handed to its tools. Bounded by `MAX_EXCLUDED_FILES`. */
+  excludedFiles?: string[];
+  retentionAligned?: boolean;
+  retentionDeadline?: Date;
+  retentionTags?: string[];
   expiredAt?: Date;
   createdAt?: Date;
   updatedAt?: Date;
@@ -375,3 +421,10 @@ export interface IConversation extends Document {
   /** Read acknowledgement; epoch is the explicit unseen-reply watermark. */
   lastSeenAt?: Date;
 }
+
+/**
+ * A stored conversation's own fields as plain data, without Mongoose document members or its
+ * message references. New contracts take and return this rather than the `IConversation` document
+ * type. `model` is named by both and is the conversation's.
+ */
+export type ConversationRecord = Omit<IConversation, Exclude<keyof Document, 'model'> | 'messages'>;

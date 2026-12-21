@@ -123,6 +123,7 @@ type AlwaysApplySkillRow = {
   name: string;
   body: string;
   author: Types.ObjectId | string;
+  source?: string;
   allowedTools?: string[];
   deployment?: boolean;
   updatedAt?: Date;
@@ -392,7 +393,10 @@ export async function getDeploymentSkillDownloadStream(
   if (!registry.hasFilePath(filepath)) {
     throw new Error('Deployment skill file is not registered');
   }
-  return fs.createReadStream(filepath);
+  /* The registry outlives the files it lists, and `fs.createReadStream` only reports a
+   * missing path as a stream error once a consumer is reading. Opening first rejects here. */
+  const handle = await fs.promises.open(filepath, 'r');
+  return handle.createReadStream();
 }
 
 export function resolveDeploymentSkillDirectory(
@@ -983,6 +987,7 @@ function toAlwaysApplyRow(skill: DeploymentSkill): AlwaysApplySkillRow {
     name: skill.name,
     body: skill.body,
     author: skill.author,
+    source: skill.source,
     deployment: true,
     updatedAt: skill.updatedAt,
     ...(skill.allowedTools !== undefined ? { allowedTools: skill.allowedTools } : {}),

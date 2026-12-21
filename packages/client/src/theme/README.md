@@ -95,6 +95,26 @@ mono family to Inconsolata over a real fallback stack, and raises every surface 
 `shadow.1`, at 0.15 alpha in light mode and 0.6 in dark. Select it for a deployment with
 `interface.theme: clickhouse` in `librechat.yaml`.
 
+### Deployment themes
+
+Set `interface.theme` in `librechat.yaml` to a bundled name such as `clickhouse`, or supply a
+versioned definition using semantic roles:
+
+```yaml
+interface:
+  theme:
+    version: 1
+    name: custom
+    modes:
+      light:
+        colors:
+          rgb-surface-primary: '243 247 250'
+```
+
+Omitted roles inherit the defaults. `ChatRoot` reads the deployment theme from the backend startup
+config and applies it inside `.librechat`. Bundled fonts ship with `standalone.css`. No host CSS is
+needed. A valid `ThemeDefinition` passed to `ChatRoot` overrides deployment data.
+
 `themeRGB`, `REACT_APP_THEME_*`, and the existing localStorage keys remain supported through legacy
 adapters. Theme application removes only variables owned by the theme module when a theme is reset.
 
@@ -316,6 +336,7 @@ function MyComponent() {
 - `bg-surface-dialog` - Dialog/modal background
 - `bg-surface-overlay` - Dialog/modal scrim, adapted per theme
 - `bg-surface-media-overlay` - Scrim, chip or progress drawn over the user's own media (lightbox, image preview, upload); `text-text-on-media` is its ink. Black and white in every bundled theme, since they frame the image rather than the page
+- `bg-surface-media-chip` - A source badge pinned over the user's media: the page tone, translucent (white at 75% in light, black at 65% in dark by default; the opacity is the `--surface-media-chip-alpha` property)
 - `bg-surface-chat` - Chat interface background
 - `bg-surface-code` - Code block chrome: toolbar, output and result switcher
 - `bg-surface-code-body` - Code block pane behind the highlighted code
@@ -439,7 +460,10 @@ Each status family has a foreground, a `-subtle` background, a `-border`, and a
 - `border-border-field-focus` - A form field's edge while it holds focus, under
   `fieldFocusStyle: border`. Follows `focus-control` when a theme names only that.
 - Form fields and labels - `h-theme-field` (`fieldHeight`) sizes `Input`, `Dropdown`
-  and `ControlCombobox`. `fieldFocusStyle` picks the focus treatment: `ring` (the
+  and `ControlCombobox`. On touch devices, where field text never drops under 16px,
+  `h-theme-field`, `h-theme-field-lg` and `h-theme-auth-field` never draw under 24px,
+  so a small UI scale or a compact theme keeps a line of room for that text; a field a
+  caller sizes itself keeps its own height. `fieldFocusStyle` picks the focus treatment: `ring` (the
   default) draws the keyboard-only focus ring, and `border` swaps the field's edge
   to `border-field-focus` on any focus, adding a 1px ring in that color on keyboard
   focus so the indicator keeps the 2px focus floor, through the
@@ -449,6 +473,14 @@ Each status family has a foreground, a `-subtle` background, a `-border`, and a
   `applyTheme` writes on every root it themes, through CSS style queries, so a
   control follows the nearest themed root. A browser without style queries
   (Firefox before 151) keeps the default `ring` and `dim` treatment.
+- `welcomeBackdrop` - What the welcome screen paints behind its greeting and
+  composer, from a closed list. `none` (the default) keeps the plain surface.
+  `dots` names a dot field; the app paints a backdrop only when a component is
+  registered for its value with `registerWelcomeBackdrop`, so a theme that asks
+  for one the build does not provide keeps the plain surface. Read from the
+  `--theme-welcome-backdrop` property `applyTheme` writes on the root, so the
+  backdrop follows a theme swap without any component naming a theme. A
+  backdrop honors `prefers-reduced-motion`.
   `Label` reads `labelSize` (follows `textSm`), `labelLeading` and
   `labelFontWeight` (`inherit` by default, so a label keeps the weight around it).
 - `text-badge-label` - The shared `Badge`'s resting label ink; a hovered or selected

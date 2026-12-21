@@ -31,7 +31,7 @@ class FakeAppBridge {
 
   capabilities: Record<string, unknown>;
   listeners = new Map<string, Listener[]>();
-  connected: unknown = null;
+  connected: { start(): Promise<void>; close(): Promise<void> } | null = null;
   closed = false;
   resourceReady: Array<Record<string, unknown>> = [];
   toolInput: unknown[] = [];
@@ -72,12 +72,14 @@ class FakeAppBridge {
     }
   }
 
-  async connect(transport: unknown) {
+  async connect(transport: NonNullable<FakeAppBridge['connected']>) {
     this.connected = transport;
+    await transport.start();
   }
 
   close() {
     this.closed = true;
+    void this.connected?.close();
   }
 
   async sendSandboxResourceReady(params: Record<string, unknown>) {
@@ -210,11 +212,32 @@ function mountBridge(
     onTeardown?: () => void;
     userId?: string;
     withoutApproval?: boolean;
+    withholdPostApprovalProof?: boolean;
   } = {},
 ) {
   const iframe = document.createElement('iframe');
   iframe.setAttribute('data-sandbox-url', SANDBOX_URL);
   document.body.appendChild(iframe);
+  const sandbox = iframe.contentWindow!;
+  Object.defineProperty(iframe, 'contentWindow', { value: sandbox });
+  let proofs = 0;
+  jest.spyOn(sandbox, 'postMessage').mockImplementation((data) => {
+    if (data?.method !== 'ui/notifications/sandbox-check-view') return;
+    if (callbacks.withholdPostApprovalProof && ++proofs > 1) return;
+    queueMicrotask(() => {
+      window.dispatchEvent(
+        new MessageEvent('message', {
+          source: sandbox,
+          origin: new URL(iframe.src).origin,
+          data: {
+            jsonrpc: '2.0',
+            method: 'ui/notifications/sandbox-view-checked',
+            params: { id: data.params.id },
+          },
+        }),
+      );
+    });
+  });
   const iframeRef = { current: iframe };
   const wrapper = ({ children }: { children: React.ReactNode }) => (
     <RecoilRoot>
@@ -274,6 +297,7 @@ describe('useAppBridge', () => {
     client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
     document.body.innerHTML = '';
     document.documentElement.className = '';
+    document.documentElement.removeAttribute('style');
   });
 
   describe('ordering', () => {
@@ -365,7 +389,7 @@ describe('useAppBridge', () => {
             };
           } else if (current === 2) {
             const connect = bridge.connect.bind(bridge);
-            bridge.connect = async (nextTransport: unknown) => {
+            bridge.connect = async (nextTransport) => {
               lifecycle.push('new-connect');
               await connect(nextTransport);
             };
@@ -472,7 +496,7 @@ describe('useAppBridge', () => {
         (t: unknown, i: unknown, c: Record<string, unknown>, o: unknown) => {
           const replacement = new FakeAppBridge(t, i, c, o);
           const connectReplacement = replacement.connect.bind(replacement);
-          replacement.connect = async (transport: unknown) => {
+          replacement.connect = async (transport) => {
             lifecycle.push('new-connect');
             await connectReplacement(transport);
           };
@@ -1318,6 +1342,16 @@ describe('useAppBridge', () => {
       view.unmount();
     });
 
+    it('does not dispatch an approved action without a fresh proof from its View', async () => {
+      const { view } = mountBridge(makeResource(), client, { withholdPostApprovalProof: true });
+      await flush();
+      const request = latest().oncalltool?.({ name: 'next', arguments: {} }, requestExtra());
+      await expect(request).resolves.toEqual({ content: [], isError: true });
+      expect(mockApproveAction).toHaveBeenCalledTimes(1);
+      expect(mockCallTool).not.toHaveBeenCalled();
+      view.unmount();
+    });
+
     it('does not run a tool if approval settles after View disposal', async () => {
       let grant: ((allowed: boolean) => void) | undefined;
       mockApproveAction.mockImplementation(
@@ -1462,6 +1496,50 @@ describe('useAppBridge', () => {
       act(() => callback([], observer));
       expect(latest().hostContextChanges).toHaveLength(1);
       measure.mockRestore();
+    });
+
+    it('supplies CSS colors on initialization and theme changes', async () => {
+      document.documentElement.style.setProperty('--surface-primary', '255 255 255');
+      document.documentElement.style.setProperty('--text-primary', '33 33 33');
+      document.documentElement.style.setProperty('--border-medium', '205 205 205 / 50%');
+      document.documentElement.style.setProperty('--text-warning', '#f90');
+      document.documentElement.style.setProperty('--surface-secondary', 'var(--missing)');
+      mountBridge(makeResource(), client);
+      await flush();
+
+      expect(AppBridge.mock.calls.at(-1)?.[3]).toEqual({
+        hostContext: expect.objectContaining({
+          theme: 'light',
+          styles: {
+            variables: {
+              '--color-background-primary': 'rgb(255 255 255)',
+              '--color-text-primary': 'rgb(33 33 33)',
+              '--color-border-primary': 'rgb(205 205 205 / 50%)',
+              '--color-text-warning': '#f90',
+            },
+          },
+        }),
+      });
+
+      await act(async () => {
+        document.documentElement.style.setProperty('--surface-primary', '33 33 33');
+        document.documentElement.style.setProperty('--text-primary', '255 255 255');
+        document.documentElement.style.removeProperty('--border-medium');
+        document.documentElement.classList.add('dark');
+        await Promise.resolve();
+      });
+      expect(latest().hostContextChanges).toEqual([
+        expect.objectContaining({
+          theme: 'dark',
+          styles: {
+            variables: {
+              '--color-background-primary': 'rgb(33 33 33)',
+              '--color-text-primary': 'rgb(255 255 255)',
+              '--color-text-warning': '#f90',
+            },
+          },
+        }),
+      ]);
     });
 
     it('pushes theme changes to a live bridge', async () => {

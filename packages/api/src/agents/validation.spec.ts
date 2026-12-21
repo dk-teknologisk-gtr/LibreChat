@@ -1,18 +1,21 @@
 import {
+  ErrorTypes,
   EModelEndpoint,
   MAX_SUBAGENTS,
   setMaxSubagents,
   MAX_SUBAGENT_GRAPH_NODES,
   MAX_GRAPH_SUBAGENT_MEMBERS,
   Providers,
+  ViolationTypes,
 } from 'librechat-data-provider';
-import type { Agent } from 'librechat-data-provider';
+import type { Agent, TModelsConfig } from 'librechat-data-provider';
 import type { Request, Response } from 'express';
 import {
   agentCreateSchema,
   agentUpdateSchema,
   agentSubagentsSchema,
   validateAgentModel,
+  bindViolationReporter,
 } from './validation';
 
 import {
@@ -656,6 +659,22 @@ describe('stateful code environments', () => {
   });
 });
 
+describe('agent text-only switch', () => {
+  it('keeps the switch on create and update', () => {
+    const created = agentCreateSchema.parse({
+      provider: 'openAI',
+      model: 'gpt-4o-mini',
+      text_only: true,
+    });
+    expect(created.text_only).toBe(true);
+    expect(agentUpdateSchema.parse({ text_only: false })).toEqual({ text_only: false });
+  });
+
+  it('rejects a switch that is not a boolean', () => {
+    expect(agentUpdateSchema.safeParse({ text_only: 'yes' }).success).toBe(false);
+  });
+});
+
 describe('agentUpdateSchema with subagents', () => {
   it('accepts a partial update with only the disabled flag set', () => {
     const result = agentUpdateSchema.safeParse({
@@ -689,55 +708,217 @@ describe('agentUpdateSchema with subagents', () => {
 });
 
 describe('validateAgentModel', () => {
-  const request = {} as Request<unknown, unknown, unknown>;
-  const response = {} as Response;
-  const logViolation = jest.fn().mockResolvedValue(undefined);
+  const reportViolation = jest.fn().mockResolvedValue(undefined);
+  const catalog = (models: TModelsConfig) => jest.fn(async (): Promise<TModelsConfig> => models);
 
   beforeEach(() => {
-    logViolation.mockClear();
+    reportViolation.mockClear();
+  });
+
+  it('accepts a model in the endpoint catalog and requests only the agent provider', async () => {
+    const getEndpointModels = catalog({ [EModelEndpoint.openAI]: ['gpt-4o'] });
+
+    const result = await validateAgentModel({
+      agent: { provider: EModelEndpoint.openAI, model: 'gpt-4o' } as Agent,
+      getEndpointModels,
+      reportViolation,
+    });
+
+    expect(result).toEqual({ isValid: true });
+    expect(getEndpointModels).toHaveBeenCalledTimes(1);
+    expect(getEndpointModels).toHaveBeenCalledWith(EModelEndpoint.openAI);
+    expect(reportViolation).not.toHaveBeenCalled();
+  });
+
+  it('rejects an agent without a model before loading any models', async () => {
+    const getEndpointModels = catalog({ [EModelEndpoint.openAI]: ['gpt-4o'] });
+
+    const result = await validateAgentModel({
+      agent: { provider: EModelEndpoint.openAI, model: '' } as Agent,
+      getEndpointModels,
+      reportViolation,
+    });
+
+    expect(result).toEqual({
+      isValid: false,
+      error: { message: `{ "type": "${ErrorTypes.MISSING_MODEL}", "info": "openAI" }` },
+    });
+    expect(getEndpointModels).not.toHaveBeenCalled();
+    expect(reportViolation).not.toHaveBeenCalled();
+  });
+
+  it('reports models that could not be loaded', async () => {
+    const result = await validateAgentModel({
+      agent: { provider: EModelEndpoint.openAI, model: 'gpt-4o' } as Agent,
+      getEndpointModels: jest.fn().mockResolvedValue(undefined),
+      reportViolation,
+    });
+
+    expect(result).toEqual({
+      isValid: false,
+      error: { message: `{ "type": "${ErrorTypes.MODELS_NOT_LOADED}" }` },
+    });
+    expect(reportViolation).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ['an empty catalog', {}],
+    ['a catalog without the provider', { [EModelEndpoint.anthropic]: ['claude'] }],
+  ])('reports an endpoint whose models are not loaded: %s', async (_label, models) => {
+    const result = await validateAgentModel({
+      agent: { provider: EModelEndpoint.openAI, model: 'gpt-4o' } as Agent,
+      getEndpointModels: catalog(models),
+      reportViolation,
+    });
+
+    expect(result).toEqual({
+      isValid: false,
+      error: {
+        message: `{ "type": "${ErrorTypes.ENDPOINT_MODELS_NOT_LOADED}", "info": "openAI" }`,
+      },
+    });
+    expect(reportViolation).not.toHaveBeenCalled();
+  });
+
+  it('logs one violation and rejects a model outside the endpoint catalog', async () => {
+    const result = await validateAgentModel({
+      agent: { provider: EModelEndpoint.openAI, model: 'gpt-5' } as Agent,
+      getEndpointModels: catalog({ [EModelEndpoint.openAI]: ['gpt-4o'] }),
+      reportViolation,
+    });
+
+    expect(result).toEqual({
+      isValid: false,
+      error: {
+        message: `{ "type": "${ViolationTypes.ILLEGAL_MODEL_REQUEST}", "info": "openAI|gpt-5" }`,
+      },
+    });
+    expect(reportViolation).toHaveBeenCalledTimes(1);
+    expect(reportViolation).toHaveBeenCalledWith(
+      ViolationTypes.ILLEGAL_MODEL_REQUEST,
+      { type: ViolationTypes.ILLEGAL_MODEL_REQUEST, model: 'gpt-5', endpoint: 'openAI' },
+      expect.anything(),
+    );
+  });
+
+  it('propagates a failure to load models instead of treating it as an empty catalog', async () => {
+    await expect(
+      validateAgentModel({
+        agent: { provider: EModelEndpoint.openAI, model: 'gpt-4o' } as Agent,
+        getEndpointModels: jest.fn().mockRejectedValue(new Error('models unavailable')),
+        reportViolation,
+      }),
+    ).rejects.toThrow('models unavailable');
+    expect(reportViolation).not.toHaveBeenCalled();
+  });
+
+  it('reads the catalog under the served name for another spelling of a provider', async () => {
+    const result = await validateAgentModel({
+      agent: { provider: 'Ollama', model: 'llama3.2' } as Agent,
+      getEndpointModels: catalog({ ollama: ['llama3.2'] }),
+      reportViolation,
+    });
+
+    expect(result).toEqual({ isValid: true });
   });
 
   it('uses the Google catalog for a Vertex AI agent', async () => {
     const result = await validateAgentModel({
-      req: request,
-      res: response,
       agent: { provider: Providers.VERTEXAI, model: 'gemini-3.7-flash' } as Agent,
-      modelsConfig: { [EModelEndpoint.google]: ['gemini-3.7-flash'] },
-      logViolation,
+      getEndpointModels: catalog({ [EModelEndpoint.google]: ['gemini-3.7-flash'] }),
+      reportViolation,
     });
 
     expect(result).toEqual({ isValid: true });
-    expect(logViolation).not.toHaveBeenCalled();
+    expect(reportViolation).not.toHaveBeenCalled();
   });
 
   it('uses an exact Vertex AI catalog when configured', async () => {
     const result = await validateAgentModel({
-      req: request,
-      res: response,
       agent: { provider: Providers.VERTEXAI, model: 'custom-vertex-model' } as Agent,
-      modelsConfig: {
+      getEndpointModels: catalog({
         [EModelEndpoint.google]: ['gemini-3.7-flash'],
         [Providers.VERTEXAI]: ['custom-vertex-model'],
-      },
-      logViolation,
+      }),
+      reportViolation,
     });
 
     expect(result).toEqual({ isValid: true });
-    expect(logViolation).not.toHaveBeenCalled();
+    expect(reportViolation).not.toHaveBeenCalled();
   });
 
   it('rejects a model absent from the shared Google catalog', async () => {
     const result = await validateAgentModel({
-      req: request,
-      res: response,
       agent: { provider: Providers.VERTEXAI, model: 'gemini-not-available' } as Agent,
-      modelsConfig: { [EModelEndpoint.google]: ['gemini-3.7-flash'] },
-      logViolation,
+      getEndpointModels: catalog({ [EModelEndpoint.google]: ['gemini-3.7-flash'] }),
+      reportViolation,
     });
 
     expect(result.isValid).toBe(false);
     expect(result.error?.message).toContain('illegal_model_request');
-    expect(logViolation).toHaveBeenCalledTimes(1);
+    expect(reportViolation).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe('validateAgentModel — an endpoint with nothing to serve', () => {
+  const agent = { id: 'agent-1', model: 'claude-opus-5', provider: 'Claude' } as never;
+
+  const config = (filter: boolean) =>
+    ({
+      endpoints: {
+        [EModelEndpoint.custom]: [
+          {
+            name: 'Claude',
+            apiKey: 'gateway-key',
+            baseURL: 'https://gateway.example.com/v1',
+            models: { default: ['claude-opus-5'], fetch: true, filter },
+          },
+        ],
+      },
+    }) as never;
+
+  it('logs a violation when the endpoint serves models, but not the one asked for', async () => {
+    const reportViolation = jest.fn().mockResolvedValue(undefined);
+
+    const result = await validateAgentModel({
+      config: config(true),
+      agent,
+      getEndpointModels: async () => ({ Claude: ['claude-sonnet-5'] }),
+      reportViolation,
+    });
+
+    expect(reportViolation).toHaveBeenCalledTimes(1);
+    expect(result.isValid).toBe(false);
+  });
+
+  /* A filtered list goes empty when the gateway stops offering the declared
+     models; banning the agent's owner for that is what this guard prevents. */
+  it('does not log a violation when a filter-managed endpoint has nothing to serve', async () => {
+    const reportViolation = jest.fn().mockResolvedValue(undefined);
+
+    const result = await validateAgentModel({
+      config: config(true),
+      agent,
+      getEndpointModels: async () => ({ Claude: [] }),
+      reportViolation,
+    });
+
+    expect(reportViolation).not.toHaveBeenCalled();
+    expect(result.isValid).toBe(false);
+    expect(result.error?.message).toContain(ErrorTypes.ENDPOINT_MODELS_NOT_LOADED);
+  });
+
+  it('still logs a violation for an empty endpoint that does not filter', async () => {
+    const reportViolation = jest.fn().mockResolvedValue(undefined);
+
+    await validateAgentModel({
+      config: config(false),
+      agent,
+      getEndpointModels: async () => ({ Claude: [] }),
+      reportViolation,
+    });
+
+    expect(reportViolation).toHaveBeenCalledTimes(1);
   });
 });
 
@@ -775,5 +956,24 @@ describe('agent tool-option safety limits', () => {
       expect(agentCreateSchema.parse({ ...base, tool_options }).tool_options).toEqual(tool_options);
       expect(agentUpdateSchema.parse({ tool_options }).tool_options).toEqual(tool_options);
     }
+  });
+});
+
+describe('bindViolationReporter', () => {
+  it('logs a violation against the request and response it was bound to', async () => {
+    const req = {} as Request<unknown, unknown, unknown>;
+    const res = {} as Response;
+    const logViolation = jest.fn().mockResolvedValue(undefined);
+    const report = bindViolationReporter(req, res, logViolation);
+
+    await report('illegal_model_request', { model: 'gpt-5' }, 2);
+
+    expect(logViolation).toHaveBeenCalledWith(
+      req,
+      res,
+      'illegal_model_request',
+      { model: 'gpt-5' },
+      2,
+    );
   });
 });

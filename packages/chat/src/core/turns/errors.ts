@@ -1,11 +1,26 @@
 import { v4 } from 'uuid';
 import { ContentTypes, tMessageSchema } from 'librechat-data-provider';
-import type { TMessage, EventSubmission, TMessageContentParts } from 'librechat-data-provider';
+import type { TMessage, EventSubmission, StoredContentPart } from 'librechat-data-provider';
 import type { TResData } from './types';
 import { getPartKeyIndex, isEmptyContentPart, preserveStreamedContentIdentity } from '../content';
 import { responseParentMessageId } from '../resumable/messages';
 
 const CONNECTION_ERROR_TEXT = 'Error connecting to server, try refreshing the page.';
+
+/**
+ * A settled error (`final` and `error`) the server sent without saving it. `sendError` attaches the
+ * conversation's reply stamp only after it saves the error turn, so a settled error without one was
+ * never persisted: rebuilding the new-chat pane into its conversation would refetch a copy that has
+ * no error row. Errors that are not settled messages keep the existing recovery.
+ */
+const isUnsavedSettledError = (data: TResData): boolean => {
+  const settled = data as Partial<TResData> & { final?: boolean; error?: boolean };
+  if (settled.final !== true || settled.error !== true) {
+    return false;
+  }
+  const lastResponseAt = settled.conversation?.lastResponseAt;
+  return typeof lastResponseAt !== 'string' || lastResponseAt.length === 0;
+};
 
 /**
  * The parts the in-flight response has streamed so far: the transcript's tail (a user row there
@@ -16,12 +31,12 @@ const CONNECTION_ERROR_TEXT = 'Error connecting to server, try refreshing the pa
  * when only the other lane produced output. The parts carry the render identity they streamed
  * under, as the final path stamps it, so the settled row does not remount.
  */
-const getStreamedContent = (message?: TMessage): TMessageContentParts[] => {
+const getStreamedContent = (message?: TMessage): StoredContentPart[] => {
   if (message == null || message.isCreatedByUser === true) {
     return [];
   }
   const streamed = message.content ?? [];
-  const parts = streamed.filter((part): part is TMessageContentParts => part != null);
+  const parts = streamed.filter((part): part is StoredContentPart => part != null);
   if (!parts.some((part) => !isEmptyContentPart(part))) {
     return [];
   }
@@ -29,15 +44,12 @@ const getStreamedContent = (message?: TMessage): TMessageContentParts[] => {
 };
 
 /** Keys the appended failure past every key the kept parts render under, physical or stamped. */
-const appendErrorPart = (
-  content: TMessageContentParts[],
-  errorText: string,
-): TMessageContentParts[] => {
+const appendErrorPart = (content: StoredContentPart[], errorText: string): StoredContentPart[] => {
   const keyIndex = content.reduce(
     (next, part, idx) => Math.max(next, getPartKeyIndex(part, idx) + 1),
     0,
   );
-  const errorPart: TMessageContentParts = { type: ContentTypes.ERROR, error: errorText };
+  const errorPart: StoredContentPart = { type: ContentTypes.ERROR, error: errorText };
   return [
     ...content,
     keyIndex === content.length ? errorPart : { ...errorPart, streamedIndex: keyIndex },
@@ -215,7 +227,7 @@ export const resolveErrorTurn = ({
   }
   return {
     conversationId: receivedConvoId,
-    recover: isNewConversationRoute,
+    recover: isNewConversationRoute && !isUnsavedSettledError(data),
     errorResponse: build(
       tMessageSchema.parse({
         ...data,

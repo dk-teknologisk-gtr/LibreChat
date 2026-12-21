@@ -14,7 +14,9 @@ import {
   mergeHeaders,
   resolveHeaders,
 } from '~/utils';
+import { resolveUserGoogleCredentials } from './auth';
 import { resolveEndpointRuntime } from '~/types';
+import { getGoogleTokenConfig } from './pricing';
 import { getGoogleConfig } from './llm';
 
 /**
@@ -67,7 +69,7 @@ export async function initializeGoogle(
   }
 
   const credentials: GoogleCredentials = useUserProvidedGoogleKey
-    ? (userKey as GoogleCredentials)
+    ? resolveUserGoogleCredentials(userKey)
     : {
         [AuthKeys.GOOGLE_SERVICE_KEY]: serviceKey,
         ...(!isVertexEndpoint && { [AuthKeys.GOOGLE_API_KEY]: GOOGLE_KEY }),
@@ -107,6 +109,7 @@ export async function initializeGoogle(
         user,
         body: requestBody,
         stripUnresolved: true,
+        preserveAgentId: true,
       })
     : undefined;
 
@@ -132,5 +135,21 @@ export async function initializeGoogle(
     result.llmConfig._lc_stream_delay = clientOptions.streamRate;
   }
 
-  return result;
+  const model = result.llmConfig.model;
+  const rates =
+    typeof model === 'string'
+      ? getGoogleTokenConfig(
+          model,
+          googleConfig?.tokenConfig,
+          result.provider === Providers.VERTEXAI
+            ? (result.llmConfig as { location?: string }).location
+            : undefined,
+        )
+      : undefined;
+  if (typeof model !== 'string' || !rates) {
+    return result;
+  }
+  // The Developer API SDK reports model IDs without its optional models/ prefix.
+  const reportedModel = model.replace(/^models\//, '');
+  return { ...result, endpointTokenConfig: { [model]: rates, [reportedModel]: rates } };
 }

@@ -1,0 +1,246 @@
+import type { AccountingBasis, ResponseAccounting } from './responseAccounting';
+
+export const CHANNEL_DELIVERY_TEXT_MAX_CHARS = 40_000;
+export const CHANNEL_DELIVERY_PRESENTATION_MAX_BYTES = 64_000;
+/** The most text of an unfinished answer a run's view carries; Slack streams at most 12,000. */
+export const CHANNEL_PREVIEW_MAX_CHARS = 12_000;
+/**
+ * A run is stored in one document (at most 16 MiB). JSON escaping can expand
+ * strings sixfold; eightfold leaves room for the service's lease envelope.
+ * This is a protocol safety ceiling, not an operator rendering preference.
+ */
+export const CHANNEL_RUN_MAX_JSON_BYTES = 128 * 1024 * 1024;
+
+/** Verified transport identities are supplied by the gateway, never by Agent output. */
+export interface SlackChannelRunActor {
+  provider?: never;
+  applicationId?: never;
+  guildId?: never;
+  teamId: string;
+  appId: string;
+  externalUserId: string;
+}
+
+export interface DiscordChannelRunActor {
+  provider: 'discord';
+  applicationId: string;
+  guildId: string;
+  externalUserId: string;
+  teamId?: never;
+  appId?: never;
+}
+
+export type ProviderChannelRunActor = SlackChannelRunActor | DiscordChannelRunActor;
+
+export type ChannelRunActor = SlackChannelRunActor;
+
+export interface ChannelRunPrincipal {
+  userId: string;
+  channelRevision: string;
+  linkId?: string;
+  linkRevision?: string;
+}
+
+export interface ChannelRunAdmission {
+  eventId: string;
+  externalChannelId: string;
+  externalThreadKey: string;
+  externalMessageKey: string;
+  actor: ChannelRunActor;
+  input: string;
+}
+
+export type ChannelRunState =
+  | 'queued'
+  | 'executing'
+  | 'requires_action'
+  | 'delivering'
+  | 'delivered'
+  | 'failed'
+  | 'cancelled'
+  | 'blocked';
+
+export interface ChannelRunFence {
+  runId: string;
+  owner: string;
+  epoch: number;
+}
+
+export interface ChannelRunUsage {
+  inputTokens: number;
+  outputTokens: number;
+  totalTokens: number;
+  cachedTokens?: number;
+  reasoningTokens?: number;
+}
+
+export interface ChannelSummaryMetric<T> {
+  coverage: 'complete' | 'partial' | 'unavailable';
+  coveredRuns: number;
+  /** Present only when every expected run is covered. */
+  value?: T;
+  /** A known subtotal, never presented as the full thread total. */
+  knownValue?: T;
+}
+
+/** Current run plus prior attempts in this actor/link revision's lane, not other thread actors. */
+export interface ChannelRunSummary {
+  version: 1;
+  scope: 'actor_lane';
+  throughSequence: number;
+  includesCurrent: true;
+  priorRuns: number;
+  expectedRuns: number;
+  observedRuns: number;
+  costUSD: ChannelSummaryMetric<string> & { basis?: AccountingBasis };
+  /** Sum of per-run admission-to-final durations, not the thread's wall-clock span. */
+  elapsedMs: ChannelSummaryMetric<number>;
+  tokens: ChannelSummaryMetric<
+    Pick<ChannelRunUsage, 'inputTokens' | 'outputTokens' | 'totalTokens'>
+  >;
+  /** Existing authorized trace UI session; never a collector URL or a raw OAuth URL. */
+  session?: { url: string };
+}
+
+/** This is a safe projection, not the Agent transcript or private reasoning. */
+export interface ChannelRunSnapshot {
+  recovery?: 'execution_state_unavailable';
+  responseId?: string;
+  text: string;
+  status: 'running' | 'requires_action' | 'completed' | 'failed' | 'cancelled';
+  /** True when a failed run hit a transient error and may be retried by its actor. */
+  retryable?: boolean;
+  elapsedMs: number;
+  usage?: ChannelRunUsage;
+  accounting?: ResponseAccounting;
+  summary?: ChannelRunSummary;
+  artifacts?: ChannelArtifact[];
+  artifactsUnavailable?: boolean;
+  activity?: 'working' | 'tool_requested' | 'tool_finished';
+  pendingAction?: {
+    actionId: string;
+    kind: 'tool_approval' | 'ask_user_question' | 'oauth';
+    expiresAt: number;
+  };
+}
+
+export interface ChannelArtifact {
+  artifactId: string;
+  filename: string;
+  mediaType: string;
+  bytes: number;
+  sha256: string;
+}
+
+/** A deterministic render plan is immutable once its first transport operation starts. */
+export interface ChannelDeliveryPart {
+  operationId: string;
+  kind: 'message' | 'artifact';
+  required: boolean;
+  text: string;
+  /** Provider-defined, versioned JSON presentation; immutable alongside the text fallback. */
+  presentation?: { format: string; payload: string };
+  /** Optional diagnostic operation; reauthorized independently of immutable answer delivery. */
+  traceUrl?: string;
+  /** Opaque server-authorized artifact identity; never an arbitrary URL or disk path. */
+  artifactId?: string;
+}
+
+export interface ChannelDeliveryPlan {
+  revision: string;
+  rendererVersion: string;
+  parts: ChannelDeliveryPart[];
+}
+
+export type ChannelDeliveryOutcome =
+  | 'planned'
+  | 'inflight'
+  | 'confirmed'
+  | 'retryable'
+  | 'unknown'
+  | 'permanent_failure';
+
+export interface ChannelDeliveryReceipt {
+  operationId: string;
+  outcome: ChannelDeliveryOutcome;
+  attempts: number;
+  externalMessageKey?: string;
+  externalFileId?: string;
+  retryAt?: number;
+  errorCode?: string;
+  upload?: { fileId: string; stage: 'allocated' | 'uploaded' };
+}
+
+export interface ChannelRunProgress
+  extends Omit<ChannelDeliveryReceipt, 'operationId' | 'externalFileId'> {
+  revision: number;
+  rendererVersion: string;
+  text: string;
+}
+
+/** Renderer of the streamed message that shows an answer while it is written. */
+export const CHANNEL_PREVIEW_RENDERER = 'slack-preview-v1';
+
+/**
+ * The streamed message that shows an answer while it is written. Recorded before Slack is asked to
+ * start it, so a run never starts two; its text is never stored.
+ */
+export interface ChannelRunPreview
+  extends Omit<ChannelDeliveryReceipt, 'operationId' | 'externalFileId' | 'upload'> {
+  rendererVersion: string;
+}
+
+export interface ChannelRunView {
+  runId: string;
+  channelId: string;
+  revision: string;
+  state: ChannelRunState;
+  admission: ChannelRunAdmission;
+  sequence: number;
+  snapshot?: ChannelRunSnapshot;
+  progress?: ChannelRunProgress;
+  preview?: ChannelRunPreview;
+  plan?: ChannelDeliveryPlan;
+  receipts: ChannelDeliveryReceipt[];
+  cancellationRequested: boolean;
+  /** Public web link to continue this run's conversation in LibreChat; never stored on the run. */
+  conversationUrl?: string;
+  /** The answer so far while the run works; never stored with the run. */
+  live?: ChannelRunLive;
+}
+
+/** What an agent is doing while it works; never which tool, nor what it thinks. */
+export const CHANNEL_RUN_ACTIVITIES = ['thinking', 'tools', 'writing'] as const;
+export type ChannelRunActivity = (typeof CHANNEL_RUN_ACTIVITIES)[number];
+
+/** The start of an unfinished answer, at most `CHANNEL_PREVIEW_MAX_CHARS`, and its full length. */
+export interface ChannelRunLive {
+  /** Empty until the agent writes its first words. */
+  text: string;
+  length: number;
+  activity?: ChannelRunActivity;
+}
+
+/** Renewal extends a fence's lifetime without returning another run snapshot. */
+export interface ChannelRunLeaseRenewal {
+  fence: ChannelRunFence;
+  leaseExpiresAt: number;
+}
+export interface ChannelRunLease extends ChannelRunLeaseRenewal {
+  run: ChannelRunView;
+}
+/** Credentials are absent when cancellation settles before execution starts. */
+export interface ChannelResponseGrant {
+  settled?: never;
+  apiKey: string;
+  requestKey: string;
+  responseId?: string;
+  request: {
+    model: string;
+    input: string;
+    background: true;
+    store: true;
+    previous_response_id?: string;
+  };
+}
+export type ChannelResponsePreparation = ChannelResponseGrant | { settled: ChannelRunView };

@@ -20,6 +20,13 @@ describe('getLLMConfig', () => {
     jest.clearAllMocks();
   });
 
+  it('keeps a structured-looking string as a literal API key', () => {
+    const key = JSON.stringify({ [AuthKeys.GOOGLE_SERVICE_KEY]: { project_id: 'project' } });
+    const result = getLLMConfig(key, { modelOptions: {} });
+    expect(result.llmConfig.apiKey).toBe(key);
+    expect(result.llmConfig.createClient).toBeUndefined();
+  });
+
   it('should create a basic configuration with default values', () => {
     const result = getLLMConfig('test-api-key', { modelOptions: {} });
 
@@ -288,19 +295,6 @@ describe('getLLMConfig', () => {
     });
 
     expect(result.llmConfig).toHaveProperty('maxTokens', 2048);
-  });
-
-  it('should handle promptCache setting', () => {
-    const result = getLLMConfig('test-api-key', {
-      modelOptions: {
-        model: 'claude-3-5-sonnet',
-        promptCache: true,
-      },
-    });
-
-    // We're not checking specific header values since that depends on the actual helper function
-    // Just verifying that the promptCache setting is processed
-    expect(result.llmConfig).toBeDefined();
   });
 
   it('should include topK and topP for Claude-3.7 models when thinking is not enabled', () => {
@@ -1226,6 +1220,50 @@ describe('getLLMConfig', () => {
         expect(result.llmConfig).not.toHaveProperty('topK');
       });
 
+      it('keeps Mythos 5.2 thinking adaptive when a saved preset disables it', () => {
+        const result = getLLMConfig('test-key', {
+          modelOptions: {
+            model: 'claude-mythos-5-2',
+            thinking: false,
+            temperature: 0.7,
+            topP: 0.9,
+            topK: 40,
+          },
+        });
+
+        expect(result.llmConfig.thinking).toMatchObject({
+          type: 'adaptive',
+          display: 'summarized',
+          block_binding: { prefix_mismatch_behavior: 'drop_block' },
+        });
+        expect(result.llmConfig.maxTokens).toBe(128000);
+        expect(result.llmConfig).not.toHaveProperty('temperature');
+        expect(result.llmConfig).not.toHaveProperty('topP');
+        expect(result.llmConfig).not.toHaveProperty('topK');
+      });
+
+      it('keeps Fable 5.2 thinking adaptive when a saved preset disables it', () => {
+        const result = getLLMConfig('test-key', {
+          modelOptions: {
+            model: 'claude-fable-5-2',
+            thinking: false,
+            temperature: 0.7,
+            topP: 0.9,
+            topK: 40,
+          },
+        });
+
+        expect(result.llmConfig.thinking).toMatchObject({
+          type: 'adaptive',
+          display: 'summarized',
+          block_binding: { prefix_mismatch_behavior: 'drop_block' },
+        });
+        expect(result.llmConfig.maxTokens).toBe(128000);
+        expect(result.llmConfig).not.toHaveProperty('temperature');
+        expect(result.llmConfig).not.toHaveProperty('topP');
+        expect(result.llmConfig).not.toHaveProperty('topK');
+      });
+
       it('should set adaptive thinking with summarized display for Fable 5', () => {
         const result = getLLMConfig('test-key', {
           modelOptions: { model: 'claude-fable-5', thinking: true },
@@ -1381,7 +1419,7 @@ describe('getLLMConfig', () => {
         expect(payload.output_config).toEqual({ effort: AnthropicEffort.max });
         expect(payload.temperature).toBeUndefined();
         expect(llmConfig.clientOptions?.defaultHeaders).toMatchObject({
-          'anthropic-beta': 'thinking-binding-controls-2026-08-01',
+          'anthropic-beta': `${FINE_GRAINED_TOOL_STREAMING_BETA},${THINKING_BINDING_BETA}`,
         });
         expect(llmConfig.createClient?.({})).toMatchObject({ region: 'global' });
       });
@@ -1429,7 +1467,7 @@ describe('getLLMConfig', () => {
               'anthropic-beta'
             ];
             expect(beta).toContain('thinking-binding-controls-2026-08-01');
-            expect(beta).not.toContain('fine-grained-tool-streaming-2025-05-14');
+            expect(beta).toContain(FINE_GRAINED_TOOL_STREAMING_BETA);
           },
         );
 
@@ -2243,9 +2281,9 @@ describe('getLLMConfig', () => {
           const headers = result.llmConfig.clientOptions?.defaultHeaders;
           expect(headers).toBeDefined();
           const betaHeader = (headers as Record<string, string>)['anthropic-beta'];
-          /** Sonnet 5.5+ (here `claude-sonnet-6`) swaps the streaming beta for the binding beta. */
+          /** Sonnet 5.5+ (here `claude-sonnet-6`) gets the binding beta as well. */
           const baseBeta = bindsThinkingBlocks(model)
-            ? THINKING_BINDING_BETA
+            ? `${FINE_GRAINED_TOOL_STREAMING_BETA},${THINKING_BINDING_BETA}`
             : FINE_GRAINED_TOOL_STREAMING_BETA;
           expect(betaHeader).toContain(baseBeta);
 
@@ -2569,12 +2607,16 @@ describe('assistant prefill', () => {
     return bodies[0].messages.map((message) => message.role);
   };
 
-  it.each(['claude-haiku-5-5', 'claude-sonnet-5-5', 'claude-opus-5-5', 'claude-fable-5-1'])(
-    'drops the trailing assistant turn for %s',
-    async (model) => {
-      expect(await sendAndCaptureMessages(model)).toEqual(['user']);
-    },
-  );
+  it.each([
+    'claude-haiku-5-5',
+    'claude-sonnet-5-5',
+    'claude-opus-5-5',
+    'claude-fable-5-1',
+    'claude-fable-5-2',
+    'claude-mythos-5-2',
+  ])('drops the trailing assistant turn for %s', async (model) => {
+    expect(await sendAndCaptureMessages(model)).toEqual(['user']);
+  });
 
   it('keeps the trailing assistant turn for claude-haiku-4-5', async () => {
     expect(await sendAndCaptureMessages('claude-haiku-4-5')).toEqual(['user', 'assistant']);

@@ -34,6 +34,10 @@ export interface BuildCatalogInputs {
     webSearch: boolean;
     runCode: boolean;
     fileSearch: boolean;
+    /** `AGENTS.CREATE`, which the Agent Builder card needs on top of its capability. */
+    agentBuilder: boolean;
+    /** `ARTIFACTS.USE`, which the artifact library card needs on top of its capability. */
+    artifacts: boolean;
   };
   /**
    * Id of the signed-in user. When provided, skills authored by this user are
@@ -93,7 +97,7 @@ const BUILTIN_DEFINITIONS: BuiltinDef[] = [
   {
     id: AgentCapabilities.file_search,
     iconKey: 'file_search',
-    nameKey: 'com_assistants_file_search',
+    nameKey: 'com_ui_tool_name_file_search',
     descriptionKey: 'com_agents_file_search_info',
   },
 ];
@@ -139,6 +143,15 @@ export function buildCatalog(inputs: BuildCatalogInputs): AgentItem[] {
       description: 'com_ui_agent_subagents_subtitle',
     });
   }
+  if (enabled.has(AgentCapabilities.subagent_graphs)) {
+    items.push({
+      kind: 'builtin',
+      id: AgentCapabilities.subagent_graphs,
+      iconKey: 'subagent_graphs',
+      name: 'com_ui_agent_graphs',
+      description: 'com_ui_agent_graphs_hint',
+    });
+  }
   for (const def of BUILTIN_DEFINITIONS) {
     if (!enabled.has(def.id)) {
       continue;
@@ -180,6 +193,26 @@ export function buildCatalog(inputs: BuildCatalogInputs): AgentItem[] {
     });
   }
 
+  if (enabled.has(AgentCapabilities.agent_builder) && inputs.permissions.agentBuilder) {
+    items.push({
+      kind: 'builtin',
+      id: AgentCapabilities.agent_builder,
+      iconKey: 'agent_builder',
+      name: 'com_ui_agent_builder',
+      description: 'com_agents_agent_builder_info',
+    });
+  }
+
+  if (enabled.has(AgentCapabilities.artifact_tools) && inputs.permissions.artifacts) {
+    items.push({
+      kind: 'builtin',
+      id: AgentCapabilities.artifact_tools,
+      iconKey: 'artifact_tools',
+      name: 'com_ui_artifact_library',
+      description: 'com_agents_artifact_library_info',
+    });
+  }
+
   if (inputs.showMemory) {
     items.push({
       kind: 'builtin',
@@ -200,7 +233,7 @@ export function buildCatalog(inputs: BuildCatalogInputs): AgentItem[] {
       items.push({
         kind: 'mcp',
         id: name,
-        name,
+        name: server.metadata?.name ?? name,
         description: server.metadata?.description ?? '',
         iconKey: 'mcp',
         server,

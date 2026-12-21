@@ -26,7 +26,7 @@ beforeAll(async () => {
 
 afterAll(async () => {
   await mongoose.disconnect();
-  await mongoServer.stop();
+  await mongoServer?.stop();
 });
 
 beforeEach(async () => {
@@ -48,5 +48,30 @@ describe('updatePluginAuth', () => {
     expect(updated?._id?.toString()).toBe(created?._id?.toString());
     expect(updated?.value).toBe('second');
     expect(await mongoose.models.PluginAuth.countDocuments(key)).toBe(1);
+  });
+});
+
+describe('deletePluginAuth', () => {
+  const serverA = { userId, pluginKey: 'mcp_server-a', authField: 'API_KEY' };
+  const serverB = { userId, pluginKey: 'mcp_server-b', authField: 'API_KEY' };
+
+  it('deletes only the named plugin field when a pluginKey is given', async () => {
+    await methods.updatePluginAuth({ ...serverA, value: 'a' });
+    await methods.updatePluginAuth({ ...serverB, value: 'b' });
+
+    const result = await methods.deletePluginAuth(serverA);
+
+    expect(result.deletedCount).toBe(1);
+    expect(await mongoose.models.PluginAuth.countDocuments(serverA)).toBe(0);
+    expect(await mongoose.models.PluginAuth.countDocuments(serverB)).toBe(1);
+  });
+
+  it('keeps deleting by field alone when no pluginKey is given', async () => {
+    await methods.updatePluginAuth({ ...serverA, value: 'a' });
+
+    const result = await methods.deletePluginAuth({ userId, authField: 'API_KEY' });
+
+    expect(result.deletedCount).toBe(1);
+    expect(await mongoose.models.PluginAuth.countDocuments({ userId })).toBe(0);
   });
 });

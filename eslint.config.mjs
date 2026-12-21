@@ -25,6 +25,15 @@ const compat = new FlatCompat({
   allConfig: js.configs.all,
 });
 
+/** Mongoose 9 warns on every query that passes these; `returnDocument` says the same thing. */
+const deprecatedQueryOptions = [
+  {
+    selector: 'Property[key.name=/^(new|returnOriginal)$/][value.raw=/^(true|false)$/]',
+    message:
+      "Use returnDocument: 'after' (or 'before') instead of the deprecated new/returnOriginal query option.",
+  },
+];
+
 const tenantModelRestrictions = [
   {
     selector: "CallExpression[callee.property.name='bulkSave']",
@@ -69,6 +78,7 @@ export default [
       'api/demo/**/*',
       'packages/client/dist/**/*',
       'packages/chat/dist/**/*',
+      'packages/chat/workbench/.cache/**/*',
       'packages/data-provider/types/**/*',
       'packages/data-provider/dist/**/*',
       'packages/data-provider/test_bundle/**/*',
@@ -247,6 +257,14 @@ export default [
               pattern: '^(Label|Description|DialogTitle|DialogDescription|SeriesLabel)(\\$\\d+)?$',
               allow: ['layout', 'icon-*', 'typography'],
             },
+            // The sweep on an in-flight label is drawn over the caller's own line of text, so
+            // the caller sets that line's size, weight and truncation, `tool-status-text`
+            // included: the status rows' type scale, which has no Tailwind form. The sweep's
+            // two colors are the theme's.
+            {
+              pattern: '^Shimmer(\\$\\d+)?$',
+              allow: ['layout', 'icon-*', 'typography', 'tool-status-text'],
+            },
             // A skeleton stands in for the caller's content, so it takes that content's
             // silhouette and footprint.
             { pattern: '^Skeleton(\\$\\d+)?$', allow: ['layout', 'icon-*', 'shape', 'spacing'] },
@@ -308,6 +326,9 @@ export default [
           allow: [
             // client/src/style.css and the library's component CSS
             'icon-*',
+            // packages/chat/src/clickhouse.css, which loads with the ClickHouse card
+            'ch-*',
+            'avatar-stroke',
             'hover-button',
             'toast-root',
             'alert-root',
@@ -317,6 +338,7 @@ export default [
             'select-item',
             'reset-rc-number-input',
             'reset-rc-number-input-text-right',
+            'choice-badge',
             'assistant-item',
             'animated-tab',
             'animated-tab-list',
@@ -329,17 +351,23 @@ export default [
             'animate-fadeIn',
             'slow-pulse',
             'hide-scrollbar',
+            'custom-icon-tint',
             'scrollbar-gutter-spacer',
+            'progress-text-wrapper',
+            'progress-text-content',
             'active',
             // put in the DOM by a dependency, not by Tailwind
             'lucide',
             'lucide-*',
             'language-*',
+            'hljs',
+            'hljs-*',
             'i-heroicons-*',
             'form-check-label',
             // Markers a selector reads rather than Tailwind styling: each one is queried by a
             // stylesheet, a component, or an e2e spec, so it carries no CSS of its own.
             'popover',
+            'librechat', // Scope marker for the packaged standalone stylesheet.
             'user-turn',
             'agent-turn',
             'final-completion',
@@ -348,19 +376,55 @@ export default [
             'hover-button-active',
             'open',
             'split-parent',
-            // Message-text markers the app's stylesheet paints; a @librechat/chat source cannot see
-            // that stylesheet, so its lint has no Tailwind entry that declares them.
+            // Message-text markers a stylesheet outside any Tailwind entry paints: the typography
+            // ships in the library's component CSS (`packages/client/src/theme/prose.css`), the
+            // rest in the app's stylesheet, which a @librechat/chat source cannot see.
             'markdown',
+            'markdown-table-wrapper',
             'prose',
+            'prose-sm',
+            'not-prose',
             'message-content',
+            'message-editor-text',
             'submitting',
             'result-streaming',
             'result-thinking',
             'shimmer',
+            'shimmer-clip',
+            'shimmer-band',
+            'shimmer-copy',
+            'attachment-settle',
+            'part-fold',
             'tool-status-text',
+            'tool-call-expand',
+            'part-expand',
+            'thought-peek',
             'message-render',
             'message-timestamp',
             'popover-animate',
+            // The thinking-level slider's spring curves, which have no theme token.
+            'composer-effort-glide',
+            'composer-effort-thumb',
+            'composer-effort-fill',
+            // The thinking button's label roll and the composer popover clock it resizes on.
+            'composer-slot-resize',
+            'composer-label-in-up',
+            'composer-label-in-down',
+            'composer-label-out-up',
+            'composer-label-out-down',
+            'animate-composer-icon',
+            'animate-composer-popover',
+            'animate-composer-popover-resize',
+            // Composer palette list chrome and row motion, painted by parts.css.
+            'composer-palette-scroll',
+            'composer-palette-rows',
+            'composer-palette-instant',
+            'animate-composer-palette-row',
+            'animate-composer-palette-row-out',
+            // The box a chat image of known dimensions reserves before it loads.
+            'chat-image-sized',
+            // Sizes the code and logs of a code-interpreter card; an e2e spec queries it too.
+            'code-analyze-block',
           ],
         },
       ],
@@ -606,7 +670,25 @@ export default [
     files: ['packages/data-schemas/**/*.ts', 'packages/api/**/*.{ts,js}', 'api/**/*.{ts,js}'],
     ignores: ['**/*.spec.{ts,js}', '**/*.test.{ts,js}'],
     rules: {
-      'no-restricted-syntax': ['error', ...tenantModelRestrictions],
+      'no-restricted-syntax': ['error', ...tenantModelRestrictions, ...deprecatedQueryOptions],
+    },
+  },
+  {
+    // **Remote agent APIs — one executor**
+    // Their routes check the request and hand it to the executor in packages/api, which builds the
+    // run. A run built here would be a second path, with its own checks to keep in step.
+    files: ['api/server/controllers/agents/{openai,responses,remote}.js'],
+    rules: {
+      'no-restricted-syntax': [
+        'error',
+        {
+          selector: 'Identifier[name=/^(createRun|createRemoteRun|executeAgentRun)$/]',
+          message:
+            'Run an envelope with createRemoteAgentExecutor() instead of building a run in the controller.',
+        },
+        ...tenantModelRestrictions,
+        ...deprecatedQueryOptions,
+      ],
     },
   },
   {
@@ -629,6 +711,7 @@ export default [
             'Avoid Model.collection.* — raw driver calls bypass all Mongoose middleware including tenant isolation. Use Mongoose model methods or tenantSafeBulkWrite() instead.',
         },
         ...tenantModelRestrictions,
+        ...deprecatedQueryOptions,
       ],
     },
   },

@@ -53,8 +53,14 @@ beforeAll(() => {
 
 let mockHeicModuleError: Error | undefined;
 const mockShowToast = jest.fn();
+const mockStartUploadWarning = jest.fn();
 const mockSetFilesLoading = jest.fn();
 const mockMutate = jest.fn();
+let mockUploadSignal:
+  | AbortSignal
+  | null
+  | ((body: FormData) => AbortSignal | undefined)
+  | undefined;
 let mockEphemeralAgent: { file_search?: boolean; execute_code?: boolean } = {};
 const mockSetEphemeralAgent = jest.fn(
   (update: (previous: typeof mockEphemeralAgent) => typeof mockEphemeralAgent, _key?: string) => {
@@ -138,10 +144,13 @@ jest.mock('~/data-provider', () => ({
   useGetFileConfig: jest.fn(() => ({ data: mockFileConfig })),
   useGetEndpointsQuery: jest.fn(() => ({ data: mockEndpointsConfig })),
   useGetAgentByIdQuery: jest.fn(() => ({ data: mockAgentQueryData })),
-  useUploadFileMutation: jest.fn((opts: MockUploadMutationOptions) => {
-    mockUploadOptions = opts;
-    return { mutate: mockMutate };
-  }),
+  useUploadFileMutation: jest.fn(
+    (opts: MockUploadMutationOptions, signal: typeof mockUploadSignal) => {
+      mockUploadOptions = opts;
+      mockUploadSignal = signal;
+      return { mutate: mockMutate };
+    },
+  ),
 }));
 
 jest.mock('~/hooks/useLocalize', () => {
@@ -152,28 +161,36 @@ jest.mock('~/hooks/useLocalize', () => {
   return { __esModule: true, default: fn, TranslationKeys: {} };
 });
 
+/** Each picked file settles with the downloaded file at its position, or `null` past the end. */
 jest.mock('../useSharePointDownload', () => ({
   __esModule: true,
-  default: (options: { onFilesDownloaded?: (files: File[]) => void | Promise<void> }) => ({
-    downloadSharePointFiles: async () => {
+  default: () => ({
+    downloadSharePointFiles: async (
+      files: unknown[],
+      onFile?: (file: unknown, downloaded: File | null) => void,
+    ) => {
       await mockDownloadGate;
       if (mockDownloadError) {
         throw mockDownloadError;
       }
-      await options.onFilesDownloaded?.(mockDownloadedFiles);
+      files.forEach((file, index) => onFile?.(file, mockDownloadedFiles[index] ?? null));
       return mockDownloadedFiles;
     },
-    isDownloading: false,
-    downloadProgress: null,
-    error: null,
   }),
 }));
 
+/** A file as the SharePoint picker hands it over. */
+const picked = (name = 'search.txt') => ({
+  id: name,
+  name,
+  size: 5,
+  webUrl: `https://contoso.sharepoint.example/${name}`,
+  driveId: 'drive-1',
+  itemId: name,
+});
+
 jest.mock('../useDelayedUploadToast', () => ({
-  useDelayedUploadToast: jest.fn(() => ({
-    startUploadTimer: jest.fn(),
-    clearUploadTimer: jest.fn(),
-  })),
+  useDelayedUploadToast: () => mockStartUploadWarning,
 }));
 
 jest.mock('~/utils/heicConverter', () => {
@@ -220,6 +237,9 @@ jest.mock('~/utils', () => {
     cachePreview: jest.fn(),
     getCachedPreview: jest.fn(() => undefined),
     removePreviewEntry: jest.fn(),
+    retainFileDeletion: jest.fn(),
+    loadPendingDiscardIds: jest.fn(() => []),
+    storePendingDiscardIds: jest.fn(),
   };
 });
 
@@ -315,6 +335,233 @@ describe('useFileHandling', () => {
     });
     expect(mockMutate).toHaveBeenCalledTimes(2);
     consoleLog.mockRestore();
+  });
+
+  it('shows localized recovery instructions when a text upload cannot be decoded', async () => {
+    const useFileHandling = await loadHook();
+    const { result } = renderHook(() => useFileHandling());
+    await act(async () => {
+      await result.current.handleFiles([new File(['data'], 'menu.txt', { type: 'text/plain' })]);
+    });
+    const body = mockMutate.mock.calls[0][0] as FormData;
+    const message = 'com_error_files_unsupported_text_encoding';
+    mockLocalize.mockImplementation((key) => (key === message ? 'Save as UTF-8' : key));
+    try {
+      act(() =>
+        mockUploadOptions.onError?.({ response: { status: 400, data: { message } } }, body),
+      );
+      await waitFor(() =>
+        expect(mockShowToast).toHaveBeenCalledWith(
+          expect.objectContaining({ message: 'Save as UTF-8', status: 'error' }),
+        ),
+      );
+    } finally {
+      mockLocalize.mockImplementation((key) => key);
+    }
+  });
+
+  it('stages exact pasted text synchronously while config is pending and cancels without uploading', async () => {
+    mockIsConfigPending = true;
+    let release!: () => void;
+    mockWaitForConfig.mockReturnValueOnce(
+      new Promise<void>((resolve) => {
+        release = resolve;
+      }),
+    );
+    const { default: useFileHandling, cancelUploads } = await import('../useFileHandling');
+    const { result } = renderHook(() => useFileHandling());
+    const onAbort = jest.fn();
+    let pending!: Promise<boolean>;
+    act(() => {
+      pending = result.current.handleFiles(
+        [new File(['exact paste'], 'pasted-text.txt', { type: 'text/plain' })],
+        EToolResources.context,
+        { fileId: 'queued-paste', pastedText: 'exact paste', onAbort },
+      );
+    });
+    expect(mockAddFile).toHaveBeenCalledWith(
+      expect.objectContaining({ file_id: 'queued-paste', pastedText: 'exact paste', progress: 0 }),
+      expect.any(Function),
+    );
+    act(() => cancelUploads(['queued-paste']));
+    expect(onAbort).toHaveBeenCalledTimes(1);
+    await act(async () => {
+      release();
+      expect(await pending).toBe(false);
+    });
+    expect(mockMutate).not.toHaveBeenCalled();
+  });
+
+  it('aborts only the selected request even when another hook owns the tray', async () => {
+    const { default: useFileHandling, cancelUploads } = await import('../useFileHandling');
+    const { result } = renderHook(() => useFileHandling());
+    await act(async () => {
+      await result.current.handleFiles([new File(['a'], 'first.txt', { type: 'text/plain' })]);
+      await result.current.handleFiles([new File(['b'], 'second.txt', { type: 'text/plain' })]);
+    });
+    const first = mockMutate.mock.calls[0][0] as FormData;
+    const second = mockMutate.mock.calls[1][0] as FormData;
+    expect(typeof mockUploadSignal).toBe('function');
+    if (typeof mockUploadSignal !== 'function')
+      throw new Error('Missing per-request signal resolver');
+    const firstSignal = mockUploadSignal(first);
+    const secondSignal = mockUploadSignal(second);
+    expect(firstSignal?.aborted).toBe(false);
+    expect(secondSignal?.aborted).toBe(false);
+    act(() => cancelUploads([first.get('file_id') as string]));
+    expect(firstSignal?.aborted).toBe(true);
+    expect(mockUploadSignal(first)).toBe(firstSignal);
+    expect(secondSignal?.aborted).toBe(false);
+  });
+
+  it('keeps reconciliation identity after a real transport abort with no success response', async () => {
+    const { default: useFileHandling, cancelUploads } = await import('../useFileHandling');
+    const { result } = renderHook(() => useFileHandling());
+    const onError = jest.fn();
+    await act(async () =>
+      result.current.handleFiles(
+        [new File(['paste'], 'pasted-text.txt', { type: 'text/plain' })],
+        EToolResources.context,
+        { fileId: 'aborted-paste', pastedText: 'paste', onError },
+      ),
+    );
+    const body = mockMutate.mock.calls[0][0] as FormData;
+    act(() => cancelUploads(['aborted-paste']));
+    act(() => mockUploadOptions.onError?.({ code: 'ERR_CANCELED' }, body));
+    expect(onError).not.toHaveBeenCalled();
+    expect(jest.requireMock('~/utils').storePendingDiscardIds).toHaveBeenCalledTimes(1);
+    expect(jest.requireMock('~/utils').storePendingDiscardIds).toHaveBeenCalledWith(0, [
+      'aborted-paste',
+    ]);
+  });
+
+  it('keeps an edited source local when its original request fails', async () => {
+    const {
+      default: useFileHandling,
+      retainPasteUpload,
+      clearUploadRecovery,
+      hasInFlightUpload,
+    } = await import('../useFileHandling');
+    const { result } = renderHook(() => useFileHandling());
+    const onError = jest.fn();
+    const onRecoveryTransferred = jest.fn();
+    await act(async () =>
+      result.current.handleFiles(
+        [new File(['original'], 'pasted-text.txt', { type: 'text/plain' })],
+        EToolResources.context,
+        { fileId: 'edited-source', pastedText: 'original', onError, onRecoveryTransferred },
+      ),
+    );
+    const body = mockMutate.mock.calls[0][0] as FormData;
+    act(() => {
+      retainPasteUpload(['edited-source']);
+      retainPasteUpload(['edited-source']);
+      mockUploadOptions.onError?.(new Error('source request failed'), body);
+    });
+    expect(onRecoveryTransferred).toHaveBeenCalledTimes(1);
+    expect(onError).not.toHaveBeenCalled();
+    expect(mockDeleteFileById).not.toHaveBeenCalled();
+    expect(hasInFlightUpload('edited-source')).toBe(false);
+    act(() => clearUploadRecovery('edited-source'));
+    expect(mockDeleteFileById).toHaveBeenCalledWith('edited-source', expect.any(Function));
+  });
+
+  it('keeps a source fallback when validation rejects it after editing began', async () => {
+    mockIsConfigPending = true;
+    let release!: () => void;
+    mockWaitForConfig.mockReturnValueOnce(
+      new Promise<void>((resolve) => {
+        release = resolve;
+      }),
+    );
+    const {
+      default: useFileHandling,
+      retainPasteUpload,
+      clearUploadRecovery,
+      hasInFlightUpload,
+    } = await import('../useFileHandling');
+    const { result } = renderHook(() => useFileHandling());
+    const onRecoveryTransferred = jest.fn();
+    let pending!: Promise<boolean>;
+    act(() => {
+      pending = result.current.handleFiles(
+        [new File(['original'], 'pasted-text.txt', { type: 'text/plain' })],
+        EToolResources.context,
+        { fileId: 'queued-source', pastedText: 'original', onRecoveryTransferred },
+      );
+      retainPasteUpload(['queued-source']);
+    });
+    mockValidateFiles.mockReturnValueOnce(false);
+    await act(async () => {
+      release();
+      expect(await pending).toBe(false);
+    });
+    expect(onRecoveryTransferred).toHaveBeenCalledTimes(1);
+    expect(mockMutate).not.toHaveBeenCalled();
+    expect(mockDeleteFileById).not.toHaveBeenCalled();
+    expect(hasInFlightUpload('queued-source')).toBe(false);
+    act(() => clearUploadRecovery('queued-source'));
+    expect(mockDeleteFileById).toHaveBeenCalledWith('queued-source', expect.any(Function));
+  });
+
+  it('does not retain a failed source in a composer that no longer owns it', async () => {
+    let isCurrent = true;
+    const {
+      default: useFileHandling,
+      retainPasteUpload,
+      clearUploadRecovery,
+    } = await import('../useFileHandling');
+    const { result } = renderHook(() => useFileHandling());
+    await act(async () =>
+      result.current.handleFiles(
+        [new File(['original'], 'pasted-text.txt', { type: 'text/plain' })],
+        EToolResources.context,
+        { fileId: 'stale-source', pastedText: 'original', isCurrent: () => isCurrent },
+      ),
+    );
+    const body = mockMutate.mock.calls[0][0] as FormData;
+    act(() => {
+      retainPasteUpload(['stale-source']);
+      isCurrent = false;
+      mockUploadOptions.onError?.(new Error('source request failed'), body);
+    });
+    expect(mockDeleteFileById).toHaveBeenCalledWith('stale-source', expect.any(Function));
+    act(() => clearUploadRecovery('stale-source'));
+  });
+
+  it('retains a late successful response for cleanup after its paste was sent inline', async () => {
+    const { default: useFileHandling, cancelUploads } = await import('../useFileHandling');
+    const { result } = renderHook(() => useFileHandling());
+    await act(async () => {
+      await result.current.handleFiles(
+        [new File(['paste'], 'pasted-text.txt', { type: 'text/plain' })],
+        EToolResources.context,
+        { fileId: 'late-paste', pastedText: 'paste' },
+      );
+    });
+    const body = mockMutate.mock.calls[0][0] as FormData;
+    act(() => cancelUploads(['late-paste']));
+    expect(jest.requireMock('~/utils').storePendingDiscardIds).toHaveBeenCalledWith(0, [
+      'late-paste',
+    ]);
+    act(() =>
+      mockUploadOptions.onSuccess?.(
+        {
+          temp_file_id: 'late-paste',
+          file_id: 'orphan',
+          filepath: '/uploads/orphan.txt',
+          type: 'text/plain',
+          filename: 'pasted-text.txt',
+          source: 'local',
+          embedded: false,
+        },
+        body,
+      ),
+    );
+    expect(jest.requireMock('~/utils').retainFileDeletion).toHaveBeenCalledWith(
+      expect.objectContaining({ file_id: 'orphan', filepath: '/uploads/orphan.txt' }),
+    );
+    expect(mockUpdateFileById).not.toHaveBeenCalled();
   });
 
   describe('endpointOverride', () => {
@@ -490,10 +737,14 @@ describe('useFileHandling', () => {
           expect.objectContaining({ fileList: [resizedFile] }),
         );
         expect(mockMutate).not.toHaveBeenCalled();
+        expect(mockLocalize).toHaveBeenCalledWith('com_error_files_size_limit', {
+          0: '5',
+          1: 'photo.jpg',
+        });
         expect(mockShowToast).toHaveBeenCalledWith({
-          message: 'File size limit exceeded: 5 MB',
+          message: 'com_error_files_size_limit',
           status: 'error',
-          duration: 5000,
+          duration: Infinity,
         });
       } finally {
         jest.useRealTimers();
@@ -531,7 +782,7 @@ describe('useFileHandling', () => {
         expect(mockShowToast).toHaveBeenCalledWith({
           message: 'com_error_files_skipped_size',
           status: 'error',
-          duration: 5000,
+          duration: Infinity,
         });
       } finally {
         jest.useRealTimers();
@@ -563,6 +814,212 @@ describe('useFileHandling', () => {
         expect(mockLocalize).toHaveBeenCalledWith('com_error_files_skipped_size', {
           0: '20',
           1: 'huge.txt, massive.txt',
+        });
+      } finally {
+        jest.useRealTimers();
+      }
+    });
+
+    it('uploads the rest of a batch when one file has an unsupported type', async () => {
+      jest.useFakeTimers({ doNotFake: ['queueMicrotask'] });
+      try {
+        mockFileConfig = mergeFileConfig({
+          endpoints: { default: { fileSizeLimit: 20, totalSizeLimit: 500 } },
+        });
+        mockValidateFiles.mockImplementation(jest.requireActual('~/utils/files').validateFiles);
+        const batch = [
+          makeSizedFile('photo.png', 'image/png', 1 * megabyte),
+          makeSizedFile('setup.exe', 'application/x-msdownload', 1 * megabyte),
+          makeSizedFile('notes.txt', 'text/plain', 1 * megabyte),
+        ];
+        const useFileHandling = await loadHook();
+        const { result } = renderHook(() => useFileHandling());
+
+        let accepted: boolean | undefined;
+        await act(async () => {
+          accepted = await result.current.handleFiles(batch);
+        });
+        await act(async () => {
+          jest.advanceTimersByTime(250);
+        });
+
+        expect(accepted).toBe(true);
+        expect(mockMutate).toHaveBeenCalledTimes(2);
+        const uploadedNames = mockMutate.mock.calls.map(
+          ([body]) => (body.get('file') as File).name,
+        );
+        expect(uploadedNames.sort()).toEqual(['notes.txt', 'photo.png']);
+        expect(mockLocalize).toHaveBeenCalledWith('com_error_files_skipped_type', {
+          0: 'setup.exe',
+        });
+        expect(mockShowToast).toHaveBeenCalledWith({
+          message: 'com_error_files_skipped_type',
+          status: 'error',
+          duration: Infinity,
+        });
+      } finally {
+        jest.useRealTimers();
+      }
+    });
+
+    it('rejects the whole batch when nothing in it has a supported type', async () => {
+      jest.useFakeTimers({ doNotFake: ['queueMicrotask'] });
+      try {
+        mockFileConfig = mergeFileConfig({
+          endpoints: { default: { fileSizeLimit: 20, totalSizeLimit: 500 } },
+        });
+        mockValidateFiles.mockImplementation(jest.requireActual('~/utils/files').validateFiles);
+        const useFileHandling = await loadHook();
+        const { result } = renderHook(() => useFileHandling());
+
+        let accepted: boolean | undefined;
+        await act(async () => {
+          accepted = await result.current.handleFiles([
+            makeSizedFile('setup.exe', 'application/x-msdownload', 1 * megabyte),
+            makeSizedFile('run.exe', 'application/x-msdownload', 2 * megabyte),
+          ]);
+        });
+        await act(async () => {
+          jest.advanceTimersByTime(250);
+        });
+
+        expect(accepted).toBe(false);
+        expect(mockMutate).not.toHaveBeenCalled();
+        expect(mockLocalize).not.toHaveBeenCalledWith(
+          'com_error_files_skipped_type',
+          expect.anything(),
+        );
+        expect(mockLocalize).toHaveBeenCalledWith('com_error_files_unsupported_type', {
+          0: 'application/x-msdownload',
+        });
+        expect(mockShowToast).toHaveBeenCalledWith({
+          message: 'com_error_files_unsupported_type',
+          status: 'error',
+          duration: Infinity,
+        });
+      } finally {
+        jest.useRealTimers();
+      }
+    });
+
+    it('does not let an unsupported file spend the last file limit slot', async () => {
+      jest.useFakeTimers({ doNotFake: ['queueMicrotask'] });
+      try {
+        mockFileConfig = mergeFileConfig({
+          endpoints: { default: { fileLimit: 2, fileSizeLimit: 20, totalSizeLimit: 500 } },
+        });
+        mockValidateFiles.mockImplementation(jest.requireActual('~/utils/files').validateFiles);
+        const useFileHandling = await loadHook();
+        const { result } = renderHook(() => useFileHandling());
+
+        await act(async () => {
+          await result.current.handleFiles([
+            makeSizedFile('attached.txt', 'text/plain', 1 * megabyte),
+          ]);
+          await Promise.resolve();
+        });
+        expect(mockMutate).toHaveBeenCalledTimes(1);
+
+        let accepted: boolean | undefined;
+        await act(async () => {
+          accepted = await result.current.handleFiles([
+            makeSizedFile('setup.exe', 'application/x-msdownload', 1 * megabyte),
+            makeSizedFile('valid.txt', 'text/plain', 2 * megabyte),
+          ]);
+          await Promise.resolve();
+        });
+        await act(async () => {
+          jest.advanceTimersByTime(250);
+        });
+
+        expect(accepted).toBe(true);
+        expect(mockMutate).toHaveBeenCalledTimes(2);
+        expect(mockLocalize).toHaveBeenCalledWith('com_error_files_skipped_type', {
+          0: 'setup.exe',
+        });
+      } finally {
+        jest.useRealTimers();
+      }
+    });
+
+    it('does not announce skipped unsupported files when the batch is rejected by total size', async () => {
+      jest.useFakeTimers({ doNotFake: ['queueMicrotask'] });
+      try {
+        mockFileConfig = mergeFileConfig({
+          endpoints: { default: { fileSizeLimit: 20, totalSizeLimit: 7 } },
+        });
+        mockValidateFiles.mockImplementation(jest.requireActual('~/utils/files').validateFiles);
+        const useFileHandling = await loadHook();
+        const { result } = renderHook(() => useFileHandling());
+
+        let accepted: boolean | undefined;
+        await act(async () => {
+          accepted = await result.current.handleFiles([
+            makeSizedFile('setup.exe', 'application/x-msdownload', 1 * megabyte),
+            makeSizedFile('one.txt', 'text/plain', 4 * megabyte),
+            makeSizedFile('two.txt', 'text/plain', 4 * megabyte),
+          ]);
+        });
+        await act(async () => {
+          jest.advanceTimersByTime(250);
+        });
+
+        expect(accepted).toBe(false);
+        expect(mockMutate).not.toHaveBeenCalled();
+        expect(mockLocalize).not.toHaveBeenCalledWith(
+          'com_error_files_skipped_type',
+          expect.anything(),
+        );
+        expect(mockLocalize).toHaveBeenCalledWith('com_error_files_total_size_limit', { 0: '7' });
+        expect(mockShowToast).toHaveBeenCalledWith({
+          message: 'com_error_files_total_size_limit',
+          status: 'error',
+          duration: Infinity,
+        });
+      } finally {
+        jest.useRealTimers();
+      }
+    });
+
+    it('reports an unsupported type error when client processing produces a disallowed MIME type', async () => {
+      jest.useFakeTimers({ doNotFake: ['queueMicrotask'] });
+      try {
+        mockFileConfig = mergeFileConfig({
+          endpoints: {
+            default: {
+              fileSizeLimit: 20,
+              totalSizeLimit: 500,
+              supportedMimeTypes: ['^image/png$'],
+            },
+          },
+        });
+        mockValidateFiles.mockImplementation(jest.requireActual('~/utils/files').validateFiles);
+        mockResizeImageIfNeeded.mockResolvedValueOnce({
+          file: makeSizedFile('photo.webp', 'image/webp', 1 * megabyte),
+          resized: true,
+        });
+        const useFileHandling = await loadHook();
+        const { result } = renderHook(() => useFileHandling());
+
+        let accepted: boolean | undefined;
+        await act(async () => {
+          accepted = await result.current.handleFiles([
+            makeSizedFile('photo.png', 'image/png', 2 * megabyte),
+          ]);
+        });
+        await act(async () => {
+          jest.advanceTimersByTime(250);
+        });
+
+        expect(accepted).toBe(false);
+        expect(mockMutate).not.toHaveBeenCalled();
+        expect(mockLocalize).toHaveBeenCalledWith('com_error_files_unsupported_type', {
+          0: 'image/webp',
+        });
+        expect(mockShowToast).toHaveBeenCalledWith({
+          message: 'com_error_files_unsupported_type',
+          status: 'error',
+          duration: Infinity,
         });
       } finally {
         jest.useRealTimers();
@@ -605,6 +1062,44 @@ describe('useFileHandling', () => {
       }
     });
 
+    it('keeps the toast that lists several errors open until it is dismissed', async () => {
+      jest.useFakeTimers({ doNotFake: ['queueMicrotask'] });
+      try {
+        mockFileConfig = mergeFileConfig({
+          endpoints: { default: { fileSizeLimit: 20, totalSizeLimit: 500 } },
+        });
+        const useFileHandling = await loadHook();
+        const { result } = renderHook(() => useFileHandling());
+
+        await act(async () => {
+          await result.current.handleFiles([
+            makeSizedFile('report.txt', 'text/plain', 1 * megabyte),
+          ]);
+          await Promise.resolve();
+        });
+        /** A duplicate and an oversized file are both skipped, so the batch reports two errors. */
+        await act(async () => {
+          await result.current.handleFiles([
+            makeSizedFile('report.txt', 'text/plain', 1 * megabyte),
+            makeSizedFile('huge.txt', 'text/plain', 21 * megabyte),
+            makeSizedFile('notes.txt', 'text/plain', 2 * megabyte),
+          ]);
+          await Promise.resolve();
+        });
+        await act(async () => {
+          jest.advanceTimersByTime(250);
+        });
+
+        expect(mockShowToast).toHaveBeenCalledWith({
+          message: 'com_error_files_skipped_dupe\n• com_error_files_skipped_size\n',
+          status: 'error',
+          duration: Infinity,
+        });
+      } finally {
+        jest.useRealTimers();
+      }
+    });
+
     it('does not announce skipped files when the batch is rejected anyway', async () => {
       jest.useFakeTimers({ doNotFake: ['queueMicrotask'] });
       try {
@@ -641,10 +1136,11 @@ describe('useFileHandling', () => {
           'com_error_files_skipped_dupe',
           expect.anything(),
         );
+        expect(mockLocalize).toHaveBeenCalledWith('com_error_files_total_size_limit', { 0: '7' });
         expect(mockShowToast).toHaveBeenCalledWith({
-          message: 'Total file size limit exceeded: 7 MB',
+          message: 'com_error_files_total_size_limit',
           status: 'error',
-          duration: 5000,
+          duration: Infinity,
         });
       } finally {
         jest.useRealTimers();
@@ -753,10 +1249,11 @@ describe('useFileHandling', () => {
 
         expect(accepted).toBe(false);
         expect(mockMutate).not.toHaveBeenCalled();
+        expect(mockLocalize).toHaveBeenCalledWith('com_error_files_total_size_limit', { 0: '7' });
         expect(mockShowToast).toHaveBeenCalledWith({
-          message: 'Total file size limit exceeded: 7 MB',
+          message: 'com_error_files_total_size_limit',
           status: 'error',
-          duration: 5000,
+          duration: Infinity,
         });
       } finally {
         jest.useRealTimers();
@@ -794,14 +1291,59 @@ describe('useFileHandling', () => {
           expect.objectContaining({ fileList: resizedFiles }),
         );
         expect(mockMutate).not.toHaveBeenCalled();
+        expect(mockLocalize).toHaveBeenCalledWith('com_error_files_total_size_limit', { 0: '7' });
         expect(mockShowToast).toHaveBeenCalledWith({
-          message: 'Total file size limit exceeded: 7 MB',
+          message: 'com_error_files_total_size_limit',
           status: 'error',
-          duration: 5000,
+          duration: Infinity,
         });
       } finally {
         jest.useRealTimers();
       }
+    });
+
+    it.each([
+      { fileLimit: 1, totalSizeLimit: 500 },
+      { fileLimit: 10, totalSizeLimit: 7 },
+    ])('counts an existing pending upload against a fresh paste: %j', async (limits) => {
+      mockFileConfig = mergeFileConfig({ endpoints: { default: limits } });
+      const ordinary = makeSizedFile('ordinary.txt', 'text/plain', 4 * megabyte);
+      const paste = makeSizedFile('pasted-text.txt', 'text/plain', 4 * megabyte);
+      const sharedState = {
+        files: new Map([
+          [
+            'ordinary-upload',
+            {
+              file_id: 'ordinary-upload',
+              file: ordinary,
+              filename: ordinary.name,
+              type: ordinary.type,
+              size: ordinary.size,
+              progress: 0.2,
+            },
+          ],
+        ]),
+        setFiles: jest.fn(),
+        setFilesLoading: mockSetFilesLoading,
+      };
+      const { useFileHandlingNoChatContext } = await import('../useFileHandling');
+      const { result } = renderHook(() => useFileHandlingNoChatContext(undefined, sharedState));
+      let accepted: boolean | undefined;
+      await act(async () => {
+        accepted = await result.current.handleFiles([paste], EToolResources.context, {
+          fileId: 'fresh-paste',
+          pastedText: 'exact text',
+        });
+      });
+      expect(accepted).toBe(false);
+      expect(mockMutate).not.toHaveBeenCalled();
+      expect(mockPartitionUploads).toHaveBeenCalledWith(
+        expect.objectContaining({
+          files: new Map([
+            ['ordinary-upload', expect.objectContaining({ file_id: 'ordinary-upload' })],
+          ]),
+        }),
+      );
     });
 
     it('validates a replacement without counting the source attachment', async () => {
@@ -839,6 +1381,107 @@ describe('useFileHandling', () => {
 
       expect(accepted).toBe(true);
       expect(mockMutate).toHaveBeenCalledTimes(1);
+    });
+
+    it('uploads a held file under its chip without counting held chips against the file limit', async () => {
+      mockValidateFiles.mockImplementation(jest.requireActual('~/utils/files').validateFiles);
+      mockFileConfig = mergeFileConfig({ endpoints: { default: { fileLimit: 1 } } });
+      const { useFileHandlingNoChatContext } = await import('../useFileHandling');
+      const { result, rerender } = renderHook(
+        ({ files }: { files: Map<string, ExtendedFile> }) =>
+          useFileHandlingNoChatContext(undefined, {
+            files,
+            setFiles: jest.fn(),
+            setFilesLoading: mockSetFilesLoading,
+          }),
+        { initialProps: { files: new Map<string, ExtendedFile>() } },
+      );
+
+      const [held, waiting] = result.current.holdFiles([
+        { filename: 'report.txt', type: 'text/plain', size: 5 },
+        { filename: 'notes.txt', type: 'text/plain', size: 5 },
+      ]);
+      const chips = mockAddFile.mock.calls.map(([chip]) => chip as ExtendedFile);
+      expect(chips[0]).toMatchObject({ filename: 'report.txt', progress: 0 });
+      rerender({ files: new Map(chips.map((chip) => [chip.file_id, chip])) });
+
+      let accepted = false;
+      await act(async () => {
+        accepted = await held.attach(new File(['hello'], 'report.txt', { type: 'text/plain' }));
+      });
+      act(() => waiting.drop());
+
+      expect(accepted).toBe(true);
+      expect(mockMutate).toHaveBeenCalledTimes(1);
+      expect((mockMutate.mock.calls[0][0] as FormData).get('file_id')).toBe(chips[0].file_id);
+    });
+
+    it('drops a held file whose chip was removed before it arrived', async () => {
+      const { useFileHandlingNoChatContext, clearUploadRecovery } = await import(
+        '../useFileHandling'
+      );
+      const { result } = renderHook(() =>
+        useFileHandlingNoChatContext(undefined, {
+          files: new Map(),
+          setFiles: jest.fn(),
+          setFilesLoading: mockSetFilesLoading,
+        }),
+      );
+      const [held] = result.current.holdFiles([
+        { filename: 'report.txt', type: 'text/plain', size: 5 },
+      ]);
+      const chip = mockAddFile.mock.calls[0][0] as ExtendedFile;
+
+      /** What the chip's remove button does for an upload in flight. */
+      act(() => clearUploadRecovery(chip.file_id));
+      let accepted = true;
+      await act(async () => {
+        accepted = await held.attach(new File(['hello'], 'report.txt', { type: 'text/plain' }));
+      });
+
+      expect(mockDeleteFileById).toHaveBeenCalledWith(chip.file_id, expect.any(Function));
+      expect(accepted).toBe(false);
+      expect(mockMutate).not.toHaveBeenCalled();
+    });
+
+    it('removes a held chip at once when its file is still waiting to upload', async () => {
+      mockIsConfigPending = true;
+      let releaseConfig: () => void = () => undefined;
+      mockWaitForConfig.mockImplementation(
+        () =>
+          new Promise<void>((resolve) => {
+            releaseConfig = resolve;
+          }),
+      );
+      const { useFileHandlingNoChatContext, clearUploadRecovery } = await import(
+        '../useFileHandling'
+      );
+      const { result } = renderHook(() =>
+        useFileHandlingNoChatContext(undefined, {
+          files: new Map(),
+          setFiles: jest.fn(),
+          setFilesLoading: mockSetFilesLoading,
+        }),
+      );
+      const [held] = result.current.holdFiles([
+        { filename: 'report.txt', type: 'text/plain', size: 5 },
+      ]);
+      const chip = mockAddFile.mock.calls[0][0] as ExtendedFile;
+      let upload: Promise<boolean> = Promise.resolve(true);
+      act(() => {
+        upload = held.attach(new File(['hello'], 'report.txt', { type: 'text/plain' }));
+      });
+
+      act(() => clearUploadRecovery(chip.file_id));
+      expect(mockDeleteFileById).toHaveBeenCalledWith(chip.file_id, expect.any(Function));
+
+      let accepted = true;
+      await act(async () => {
+        releaseConfig();
+        accepted = await upload;
+      });
+      expect(accepted).toBe(false);
+      expect(mockMutate).not.toHaveBeenCalled();
     });
 
     it('uploads the selected file when the input is reset before processing starts', async () => {
@@ -907,7 +1550,7 @@ describe('useFileHandling', () => {
         expect(mockShowToast).toHaveBeenCalledWith({
           message: 'com_error_files_dupe',
           status: 'error',
-          duration: 5000,
+          duration: Infinity,
         });
       } finally {
         jest.useRealTimers();
@@ -998,10 +1641,11 @@ describe('useFileHandling', () => {
         });
 
         expect(mockMutate).toHaveBeenCalledTimes(1);
+        expect(mockLocalize).toHaveBeenCalledWith('com_error_files_total_size_limit', { 0: '7' });
         expect(mockShowToast).toHaveBeenCalledWith({
-          message: 'Total file size limit exceeded: 7 MB',
+          message: 'com_error_files_total_size_limit',
           status: 'error',
-          duration: 5000,
+          duration: Infinity,
         });
       } finally {
         jest.useRealTimers();
@@ -1033,10 +1677,11 @@ describe('useFileHandling', () => {
         expect(mockValidateFileSizes).toHaveBeenCalledTimes(2);
         expect(mockValidateFileSizes.mock.calls[1][0].files.size).toBe(1);
         expect(mockMutate).toHaveBeenCalledTimes(1);
+        expect(mockLocalize).toHaveBeenCalledWith('com_error_files_total_size_limit', { 0: '7' });
         expect(mockShowToast).toHaveBeenCalledWith({
-          message: 'Total file size limit exceeded: 7 MB',
+          message: 'com_error_files_total_size_limit',
           status: 'error',
-          duration: 5000,
+          duration: Infinity,
         });
       } finally {
         jest.useRealTimers();
@@ -1370,60 +2015,6 @@ describe('useFileHandling', () => {
       expect(formData.get('useResponsesApi')).toBeNull();
     });
 
-    it('does not enter assistants upload path when override is agents', async () => {
-      mockConversation = {
-        conversationId: 'convo-1',
-        endpoint: 'assistants',
-        endpointType: 'assistants',
-      };
-
-      const useFileHandling = await loadHook();
-      const { result } = renderHook(() =>
-        useFileHandling({
-          endpointOverride: EModelEndpoint.agents,
-          additionalMetadata: { agent_id: 'agent-123' },
-        }),
-      );
-
-      const textFile = new File(['hello'], 'test.txt', { type: 'text/plain' });
-
-      await act(async () => {
-        await result.current.handleFiles([textFile]);
-      });
-
-      expect(mockMutate).toHaveBeenCalledTimes(1);
-      const formData: FormData = mockMutate.mock.calls[0][0];
-      expect(formData.get('endpoint')).toBe(EModelEndpoint.agents);
-      expect(formData.get('message_file')).toBeNull();
-      expect(formData.get('version')).toBeNull();
-      expect(formData.get('model')).toBeNull();
-      expect(formData.get('assistant_id')).toBeNull();
-    });
-
-    it('enters assistants path without override when conversation is assistants', async () => {
-      mockConversation = {
-        conversationId: 'convo-1',
-        endpoint: 'assistants',
-        endpointType: 'assistants',
-        assistant_id: 'asst-456',
-        model: 'gpt-4',
-      };
-
-      const useFileHandling = await loadHook();
-      const { result } = renderHook(() => useFileHandling());
-
-      const textFile = new File(['hello'], 'test.txt', { type: 'text/plain' });
-
-      await act(async () => {
-        await result.current.handleFiles([textFile]);
-      });
-
-      expect(mockMutate).toHaveBeenCalledTimes(1);
-      const formData: FormData = mockMutate.mock.calls[0][0];
-      expect(formData.get('endpoint')).toBe('assistants');
-      expect(formData.get('message_file')).toBe('true');
-    });
-
     it('falls back to "default" when no conversation endpoint and no override', async () => {
       mockConversation = {
         conversationId: Constants.NEW_CONVO as string,
@@ -1467,34 +2058,6 @@ describe('useFileHandling', () => {
       const formData: FormData = mockMutate.mock.calls[0][0];
       expect(formData.get('conversationId')).toBeNull();
       expect(formData.get('isTemporary')).toBe('true');
-    });
-
-    it('does not send temporary flag for assistant builder uploads', async () => {
-      mockIsTemporary = true;
-      mockConversation = {
-        conversationId: 'temporary-convo',
-        endpoint: 'openAI',
-        endpointType: 'custom',
-      };
-
-      const useFileHandling = await loadHook();
-      const { result } = renderHook(() =>
-        useFileHandling({
-          additionalMetadata: { assistant_id: 'asst-123' },
-        }),
-      );
-
-      const textFile = new File(['hello'], 'test.txt', { type: 'text/plain' });
-
-      await act(async () => {
-        await result.current.handleFiles([textFile]);
-      });
-
-      expect(mockMutate).toHaveBeenCalledTimes(1);
-      const formData: FormData = mockMutate.mock.calls[0][0];
-      expect(formData.get('assistant_id')).toBe('asst-123');
-      expect(formData.get('conversationId')).toBeNull();
-      expect(formData.get('isTemporary')).toBeNull();
     });
 
     it('does not send temporary flag for agent builder uploads', async () => {
@@ -1826,7 +2389,7 @@ describe('useFileHandling', () => {
         const { result } = renderHook(() => useSharePoint());
         let pending: Promise<void> = Promise.resolve();
         act(() => {
-          pending = result.current.handleSharePointFiles([]);
+          pending = result.current.handleSharePointFiles([picked()]);
         });
         expect(mockMutate).not.toHaveBeenCalled();
         setFileSearchChoice(conversationId, false);
@@ -2014,12 +2577,7 @@ describe('useFileHandling', () => {
           ),
         );
         await act(async () => {
-          const promise = result.current.handleSharePointFiles([]);
-          if (mode === 'download failure') {
-            await expect(promise).rejects.toThrow('download failed');
-          } else {
-            await promise;
-          }
+          await result.current.handleSharePointFiles([picked()]);
         });
         expect(mockSetEphemeralAgent).not.toHaveBeenCalled();
         if (mode === 'success') {
@@ -2141,7 +2699,9 @@ describe('useFileHandling', () => {
       expect(mockMutate).not.toHaveBeenCalled();
     });
 
-    it('reports the temporary id at upload start and success', async () => {
+    it('dismisses the upload warning and reports the temporary id on success', async () => {
+      const dismissWarning = jest.fn();
+      mockStartUploadWarning.mockReturnValueOnce(dismissWarning);
       const onStart = jest.fn();
       const onSuccess = jest.fn();
       const useFileHandling = await loadHook();
@@ -2175,6 +2735,7 @@ describe('useFileHandling', () => {
       });
 
       expect(onSuccess).toHaveBeenCalledWith(fileId);
+      expect(dismissWarning).toHaveBeenCalledTimes(1);
     });
 
     it('keeps the upload delivery path on the completed attachment', async () => {
@@ -2237,7 +2798,10 @@ describe('useFileHandling', () => {
       consoleLog.mockRestore();
     });
 
-    it('runs the matching recovery when the first of two concurrent uploads fails', async () => {
+    it('dismisses only the failed upload warning and runs its recovery', async () => {
+      const dismissFirst = jest.fn();
+      const dismissSecond = jest.fn();
+      mockStartUploadWarning.mockReturnValueOnce(dismissFirst).mockReturnValueOnce(dismissSecond);
       const consoleLog = jest.spyOn(console, 'log').mockImplementation(() => undefined);
       const firstRecovery = jest.fn();
       const secondRecovery = jest.fn();
@@ -2267,10 +2831,14 @@ describe('useFileHandling', () => {
 
       act(() => mockUploadOptions.onError?.(new Error('first upload failed'), firstUploadBody));
       expect(firstRecovery).toHaveBeenCalledTimes(1);
+      expect(dismissFirst).toHaveBeenCalledTimes(1);
+      expect(dismissSecond).not.toHaveBeenCalled();
       consoleLog.mockRestore();
     });
 
-    it('does not recover pasted text after a separate file form removes the pending attachment', async () => {
+    it('dismisses the warning when a separate file form removes the pending attachment', async () => {
+      const dismissWarning = jest.fn();
+      mockStartUploadWarning.mockReturnValueOnce(dismissWarning);
       const consoleLog = jest.spyOn(console, 'log').mockImplementation(() => undefined);
       const recovery = jest.fn();
       const { default: useFileHandling, useFileHandlingNoChatContext } = await import(
@@ -2299,6 +2867,7 @@ describe('useFileHandling', () => {
       act(() => {
         removalResult.current.abortUpload(fileId);
       });
+      expect(dismissWarning).toHaveBeenCalledTimes(1);
       act(() => uploadOptions.onError?.(new Error('upload failed after removal'), uploadBody));
 
       expect(recovery).not.toHaveBeenCalled();
@@ -2574,6 +3143,25 @@ describe('useFileHandling', () => {
       expect(updatedIds).toContain(fileId);
       expect(updatedIds).not.toContain('an-id-the-client-never-sent');
       consoleLog.mockRestore();
+    });
+
+    it('skips browser image decoding for explicit execute_code SVG uploads', async () => {
+      const useFileHandling = await loadHook();
+      const { result } = renderHook(() => useFileHandling());
+      const svg = new File(['<svg><rect/></svg>'], 'logo.svg', { type: 'image/svg+xml' });
+
+      /** Even an SVG that fails Image decoding (e.g. missing xmlns) must still upload
+       * to the code interpreter without width/height so it routes through /api/files. */
+      mockImageDecodes = false;
+      await act(async () => {
+        await result.current.handleFiles([svg], 'execute_code');
+      });
+
+      expect(mockMutate).toHaveBeenCalledTimes(1);
+      const uploadBody = mockMutate.mock.calls[0][0] as FormData;
+      expect(uploadBody.get('tool_resource')).toBe('execute_code');
+      expect(uploadBody.get('width')).toBeNull();
+      expect(uploadBody.get('height')).toBeNull();
     });
   });
 });

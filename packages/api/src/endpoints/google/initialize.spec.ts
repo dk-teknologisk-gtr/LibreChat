@@ -1,5 +1,5 @@
 import { Providers } from '@librechat/agents';
-import { AuthKeys, EModelEndpoint } from 'librechat-data-provider';
+import { AuthKeys, EModelEndpoint, ErrorTypes } from 'librechat-data-provider';
 import type { EndpointDbMethods, ServerRequest } from '~/types';
 
 const mockGetGoogleConfig = jest.fn(
@@ -26,6 +26,7 @@ jest.mock('~/utils', () => ({
 }));
 
 import { initializeGoogle } from './initialize';
+import { resolveConfigHeaders } from '~/utils/headers';
 
 function createDb(): EndpointDbMethods {
   return {
@@ -68,6 +69,107 @@ describe('initializeGoogle', () => {
 
   afterAll(() => {
     process.env = originalEnv;
+  });
+
+  it.each([EModelEndpoint.google, Providers.VERTEXAI])(
+    'carries configured rates into %s chat and Agent initialization',
+    async (endpoint) => {
+      process.env.GOOGLE_KEY = 'test-key';
+      process.env.VERTEX_PROJECT_ID = 'test-project';
+      mockLoadServiceKey.mockResolvedValue(null);
+      mockGetGoogleConfig.mockImplementationOnce((credentials, options) =>
+        jest.requireActual('./llm').getGoogleConfig(credentials, options),
+      );
+      const req = createReq();
+      if (!req.config) throw new Error('Expected initialized test config');
+      req.config.endpoints = {
+        google: {
+          tokenConfig: {
+            'gemini-2.5-flash': { prompt: 0, completion: 0, cacheRead: 0 },
+          },
+        },
+      };
+      const result = await initializeGoogle({
+        runtime: { appConfig: req.config, user: req.user, requestBody: {} },
+        endpoint,
+        model_parameters: { model: 'models/gemini-2.5-flash' },
+        db: createDb(),
+      });
+      expect(result.endpointTokenConfig).toEqual({
+        'models/gemini-2.5-flash': { prompt: 0, completion: 0, cacheRead: 0, read: 0 },
+        'gemini-2.5-flash': { prompt: 0, completion: 0, cacheRead: 0, read: 0 },
+      });
+      expect(result.provider).toBe(
+        endpoint === EModelEndpoint.google ? Providers.GOOGLE : Providers.VERTEXAI,
+      );
+    },
+  );
+
+  it.each(['google', 'all'])(
+    'resolves %s agent headers after initialization without touching provider auth',
+    async (endpoint) => {
+      const apiKey = 'literal-${NOT_AN_ENV_VAR}-{{LIBRECHAT_AGENT_ID}}';
+      process.env.GOOGLE_KEY = apiKey;
+      process.env.GOOGLE_AUTH_HEADER = 'true';
+      mockIsEnabled.mockImplementation((value) => value === 'true');
+      mockGetGoogleConfig.mockImplementationOnce((credentials, options) =>
+        jest.requireActual('./llm').getGoogleConfig(credentials, options),
+      );
+      const req = createReq();
+      if (!req.config) throw new Error('Expected initialized test config');
+      const configuredHeaders = { 'X-Agent-Id': '{{LIBRECHAT_AGENT_ID}}' };
+      req.config.endpoints =
+        endpoint === 'google'
+          ? { google: { headers: configuredHeaders } }
+          : { all: { headers: configuredHeaders } };
+      const result = await initializeGoogle({
+        req,
+        endpoint: EModelEndpoint.google,
+        model_parameters: { model: 'gemini-2.5-flash' },
+        db: createDb(),
+      });
+      const headers = (result.llmConfig as { customHeaders?: Record<string, string> })
+        .customHeaders;
+      expect(headers?.['X-Agent-Id']).toBe('{{LIBRECHAT_AGENT_ID}}');
+      expect(headers?.Authorization).toBe(`Bearer ${apiKey}`);
+      resolveConfigHeaders({ llmConfig: result.llmConfig, agent: { id: 'agent_root' } });
+      const resolved = (result.llmConfig as { customHeaders?: Record<string, string> })
+        .customHeaders;
+      expect(resolved?.['X-Agent-Id']).toBe('agent_root');
+      expect(resolved?.Authorization).toBe(`Bearer ${apiKey}`);
+    },
+  );
+
+  it.each([
+    ['google', 'Authorization'],
+    ['google', 'authorization'],
+    ['all', 'Authorization'],
+    ['all', 'authorization'],
+  ])('resolves operator %s %s without provider-managed auth', async (endpoint, name) => {
+    process.env.GOOGLE_KEY = 'test-key';
+    mockIsEnabled.mockImplementation((value) => value === 'true');
+    mockGetGoogleConfig.mockImplementationOnce((credentials, options) =>
+      jest.requireActual('./llm').getGoogleConfig(credentials, options),
+    );
+    const req = createReq();
+    if (!req.config) throw new Error('Expected initialized test config');
+    const headers = { [name]: 'Bearer {{LIBRECHAT_USER_TENANT_ID}}/{{LIBRECHAT_AGENT_ID}}' };
+    req.config.endpoints = endpoint === 'google' ? { google: { headers } } : { all: { headers } };
+    const result = await initializeGoogle({
+      req,
+      endpoint: EModelEndpoint.google,
+      model_parameters: { model: 'gemini-2.5-flash' },
+      db: createDb(),
+    });
+    const runConfig = { ...result.llmConfig };
+    resolveConfigHeaders({
+      llmConfig: runConfig,
+      tenantId: 'tenant-one',
+      agent: { id: 'agent_root' },
+    });
+    expect((runConfig as { customHeaders?: Record<string, string> }).customHeaders?.[name]).toBe(
+      'Bearer tenant-one/agent_root',
+    );
   });
 
   it('forces Vertex AI ADC config and ignores GOOGLE_KEY for vertexai endpoint', async () => {
@@ -147,7 +249,86 @@ describe('initializeGoogle', () => {
     expect(mockCheckUserKeyExpiry).not.toHaveBeenCalled();
 
     const [credentials] = getGoogleConfigCall();
-    expect(credentials).toBe('user-google-key');
+    expect(credentials).toEqual({ [AuthKeys.GOOGLE_API_KEY]: 'user-google-key' });
+  });
+
+  it('rejects unsupported stored Google credential types at use time', async () => {
+    process.env.GOOGLE_KEY = 'user_provided';
+    const db = createDb();
+    jest.mocked(db.getUserKey).mockResolvedValue(
+      JSON.stringify({
+        [AuthKeys.GOOGLE_SERVICE_KEY]: JSON.stringify({ type: 'authorized_user' }),
+      }),
+    );
+    await expect(
+      initializeGoogle({
+        req: createReq(),
+        endpoint: EModelEndpoint.google,
+        model_parameters: { model: 'gemini-2.5-flash' },
+        db,
+      }),
+    ).rejects.toThrow(ErrorTypes.INVALID_USER_KEY);
+    expect(mockGetGoogleConfig).not.toHaveBeenCalled();
+  });
+
+  it.each([undefined, 'service_account'])(
+    'uses only safe service-account fields for a stored Google key with type %s',
+    async (type) => {
+      process.env.GOOGLE_KEY = 'user_provided';
+      const db = createDb();
+      jest.mocked(db.getUserKey).mockResolvedValue(
+        JSON.stringify({
+          [AuthKeys.GOOGLE_SERVICE_KEY]: JSON.stringify({
+            type,
+            project_id: 'project',
+            client_email: 'account@example.test',
+            private_key: 'key',
+            token_uri: 'https://custom.example.test',
+            extra: 'ignored',
+          }),
+        }),
+      );
+      await initializeGoogle({
+        req: createReq(),
+        endpoint: EModelEndpoint.google,
+        model_parameters: { model: 'gemini-2.5-flash' },
+        db,
+      });
+      const [credentials] = getGoogleConfigCall();
+      expect(credentials[AuthKeys.GOOGLE_SERVICE_KEY]).toEqual({
+        type: 'service_account',
+        project_id: 'project',
+        client_email: 'account@example.test',
+        private_key: 'key',
+      });
+    },
+  );
+
+  it('preserves API-key precedence when a stored Google key also has a service account', async () => {
+    process.env.GOOGLE_KEY = 'user_provided';
+    const db = createDb();
+    jest.mocked(db.getUserKey).mockResolvedValue(
+      JSON.stringify({
+        [AuthKeys.GOOGLE_API_KEY]: 'saved-api-key',
+        [AuthKeys.GOOGLE_SERVICE_KEY]: JSON.stringify({
+          type: 'service_account',
+          project_id: 'project',
+          client_email: 'account@example.test',
+          private_key: 'key',
+        }),
+      }),
+    );
+    mockGetGoogleConfig.mockImplementationOnce((credentials, options) =>
+      jest.requireActual('./llm').getGoogleConfig(credentials, options),
+    );
+    const result = await initializeGoogle({
+      req: createReq(),
+      endpoint: EModelEndpoint.google,
+      model_parameters: { model: 'gemini-2.5-flash' },
+      db,
+    });
+    expect(result.provider).toBe(Providers.GOOGLE);
+    expect(result.llmConfig).toHaveProperty('apiKey', 'saved-api-key');
   });
 
   it('resolves configured headers at init (merged over endpoints.all) before getGoogleConfig', async () => {

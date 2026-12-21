@@ -1,9 +1,9 @@
-import { useCallback, useEffect, useState } from 'react';
-import { useAtomValue } from 'jotai';
+import { useCallback, useEffect, useState, useRef } from 'react';
 import { useRecoilValue } from 'recoil';
+import { useAtomValue, useSetAtom } from 'jotai';
 import { filesFamily } from '@librechat/chat/react';
-import { QueryKeys } from 'librechat-data-provider';
 import { useQueryClient } from '@tanstack/react-query';
+import { QueryKeys, fileConfig as defaultFileConfig } from 'librechat-data-provider';
 import type { FileSources, TFile } from 'librechat-data-provider';
 import type { MouseEvent } from 'react';
 import type { ExtendedFile } from '~/common';
@@ -36,6 +36,7 @@ import {
   takeRetainedFileDeletions,
 } from '~/utils';
 import { useGetFiles, useGetFileConfig, useDeleteFilesMutation } from '~/data-provider';
+import { guardPlaygroundNavigation } from '~/components/Chat/Playground/state';
 import { useChatSettings } from '~/Providers/ChatSettingsContext';
 import useNewConvo from '~/hooks/useNewConvo';
 import store from '~/store';
@@ -122,6 +123,7 @@ export default function useNewChat({
 }: UseNewChatParams = {}): UseNewChatResult {
   const queryClient = useQueryClient();
   const { newConversation } = useNewConvo(index);
+  const guard = useSetAtom(guardPlaygroundNavigation);
   const conversationId = useRecoilValue(store.conversationIdByIndex(index));
   const files = useAtomValue(filesFamily(index));
   const { saveDrafts } = useChatSettings();
@@ -139,6 +141,30 @@ export default function useNewChat({
     loadPendingDiscardIds(index),
   );
   const [retainedGeneration, setRetainedGeneration] = useState(0);
+  const reconciliationAttempts = useRef(new Map<string, number>());
+  const fileListRef = useRef(fileList);
+  fileListRef.current = fileList;
+
+  useEffect(() => {
+    if (!hasFileConfig) return;
+    const pending = new Set(pendingDiscardIds);
+    for (const id of reconciliationAttempts.current.keys()) {
+      if (!pending.has(id)) reconciliationAttempts.current.delete(id);
+    }
+    let refresh = false;
+    const limit = retryLimit ?? defaultFileConfig.deletionRetryLimit;
+    for (const id of pendingDiscardIds) {
+      if (findFilesRecord(fileListRef.current, id)) continue;
+      const attempts = reconciliationAttempts.current.get(id) ?? 0;
+      if (attempts >= limit) continue;
+      reconciliationAttempts.current.set(id, attempts + 1);
+      refresh = true;
+    }
+    if (!refresh) return;
+    // An aborted response can outlive its client. Resolve its UUID through the owner-scoped list.
+    void queryClient.refetchQueries({ queryKey: [QueryKeys.files] }, { cancelRefetch: false });
+    scheduleRetainedFileDeletionRetry(true);
+  }, [pendingDiscardIds, retainedGeneration, hasFileConfig, retryLimit, queryClient]);
 
   const setPendingDiscardIds = useCallback(
     (updater: string[] | ((current: string[]) => string[])) => {
@@ -233,10 +259,16 @@ export default function useNewChat({
         const record = findFilesRecord(fileList, fileId);
         return [fileId, record?.file_id, record?.temp_file_id].some((id) => isPasteSubmitted(id));
       };
+      const reattachedByIdentity = (fileId: string): boolean => {
+        const record = findFilesRecord(fileList, fileId);
+        return [fileId, record?.file_id, record?.temp_file_id].some(
+          (id) => id != null && reattached.has(id),
+        );
+      };
       const deletable: DeletableRecord[] = [];
       const stillPending: string[] = [];
       for (const fileId of pendingDiscardIds) {
-        if (reattached.has(fileId) || consumedBySubmission(fileId)) {
+        if (reattachedByIdentity(fileId) || consumedBySubmission(fileId)) {
           continue;
         }
         const record = findFilesRecord(fileList, fileId);
@@ -253,10 +285,10 @@ export default function useNewChat({
        * cannot be rebuilt, so they retry here until one succeeds. A file the composer has
        * since reattached, or that a message has since consumed, is no longer ours to retry. */
       const retainedToRetry = retained.filter(
-        (record) => !reattached.has(record.file_id) && !consumedBySubmission(record.file_id),
+        (record) => !reattachedByIdentity(record.file_id) && !consumedBySubmission(record.file_id),
       );
       for (const record of retained) {
-        if (reattached.has(record.file_id) || consumedBySubmission(record.file_id)) {
+        if (reattachedByIdentity(record.file_id) || consumedBySubmission(record.file_id)) {
           clearRetainedFileDeletion(record.file_id);
         }
       }
@@ -294,7 +326,7 @@ export default function useNewChat({
     setPendingDiscardIds,
   ]);
 
-  const startNewChat = useCallback(() => {
+  const start = useCallback(() => {
     clearMessagesCache(queryClient, conversationId);
     queryClient.invalidateQueries([QueryKeys.messages]);
     /** The unsaved-chat draft key outlives the reset and `useAutoSave` restores from it on the way
@@ -473,6 +505,10 @@ export default function useNewChat({
     files,
     setPendingDiscardIds,
   ]);
+
+  const startNewChat = useCallback(() => {
+    if (!guard(null, start)) start();
+  }, [guard, start]);
 
   const handleNewChatClick = useCallback(
     (event: MouseEvent<HTMLElement>) => {

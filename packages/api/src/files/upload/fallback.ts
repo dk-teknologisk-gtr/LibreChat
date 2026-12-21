@@ -5,6 +5,8 @@ import type {
   EndpointFileConfig,
   TDefaultLLMDeliveryPath,
 } from 'librechat-data-provider';
+import type { DecodeTextOptions } from '~/files/decode';
+import type { TurnCaller } from '~/agents/scope';
 import {
   extractInspectableFileText,
   getFileExtractionLogDetails,
@@ -42,8 +44,14 @@ interface ExtractedText {
 
 /** The built-in readers fallback text comes from. */
 export interface UploadFallbackTextExtractors {
-  parseDocument: (params: { file: Express.Multer.File }) => Promise<ExtractedText>;
-  parseTextNative: (file: Express.Multer.File) => Promise<ExtractedText>;
+  parseDocument: (params: {
+    file: Express.Multer.File;
+    req?: Pick<TurnCaller, 'config'>;
+  }) => Promise<ExtractedText>;
+  parseTextNative: (
+    file: Express.Multer.File,
+    options?: DecodeTextOptions,
+  ) => Promise<ExtractedText>;
 }
 
 const builtInExtractors: UploadFallbackTextExtractors = { parseDocument, parseTextNative };
@@ -88,12 +96,14 @@ export function getUploadFallbackTextPlan(
 export async function resolveUploadFallbackText({
   file,
   fileId,
+  req,
   filters,
   extractors = builtInExtractors,
   ...route
 }: Omit<UploadFallbackTextRoute, 'mimeType'> & {
   file: Express.Multer.File;
   fileId: string;
+  req?: Pick<TurnCaller, 'config'>;
   filters?: FiltersConfig;
   extractors?: UploadFallbackTextExtractors;
 }): Promise<string | undefined> {
@@ -115,12 +125,15 @@ export async function resolveUploadFallbackText({
     return undefined;
   };
   try {
+    const decodeOptions: DecodeTextOptions = {
+      allowWindows1252: req?.config?.fileConfig?.text?.allowWindows1252Fallback ?? true,
+    };
     const result = await extractInspectableFileText({
       filters,
       extract: () =>
         plan === UPLOAD_FALLBACK_TEXT_PLANS.documentParser
-          ? extractors.parseDocument({ file })
-          : extractors.parseTextNative(file),
+          ? extractors.parseDocument({ file, req })
+          : extractors.parseTextNative(file, decodeOptions),
     });
     const text = result?.text;
     if (typeof text !== 'string' || text.trim().length === 0) {

@@ -1,12 +1,13 @@
-import React from 'react';
+import React, { useContext } from 'react';
 import * as Ariakit from '@ariakit/react';
 import { ChevronDown } from 'lucide-react';
-import { DropdownPopup, Skeleton } from '@librechat/client';
 import { AccessRoleIds, ResourceType } from 'librechat-data-provider';
 import { useGetAccessRolesQuery } from 'librechat-data-provider/react-query';
+import { DropdownPopup, Skeleton, disabledFillClasses } from '@librechat/client';
 import type { AccessRole } from 'librechat-data-provider';
 import type * as t from '~/common';
 import { cn, getRoleLocalizationKeys, RESOURCE_CONFIGS } from '~/utils';
+import { MenuContainerContext } from './container';
 import { useLocalize } from '~/hooks';
 
 interface AccessRolesPickerProps {
@@ -15,6 +16,7 @@ interface AccessRolesPickerProps {
   resourceType?: ResourceType;
   selectedRoleId?: AccessRoleIds;
   onRoleChange: (roleId: AccessRoleIds) => void;
+  disabled?: boolean;
   className?: string;
 }
 
@@ -24,9 +26,11 @@ export default function AccessRolesPicker({
   resourceType = ResourceType.AGENT,
   selectedRoleId = AccessRoleIds.AGENT_VIEWER,
   onRoleChange,
+  disabled = false,
   className = '',
 }: AccessRolesPickerProps) {
   const localize = useLocalize();
+  const menuContainer = useContext(MenuContainerContext);
   const menuId = React.useId();
   const [isOpen, setIsOpen] = React.useState(false);
   const { data: accessRoles, isLoading: rolesLoading } = useGetAccessRolesQuery(resourceType);
@@ -82,14 +86,17 @@ export default function AccessRolesPicker({
         trigger={
           <Ariakit.MenuButton
             id={id}
+            disabled={disabled}
             aria-label={
               ariaLabel || selectedRoleInfo?.description || localize('com_ui_role_select')
             }
             className={cn(
-              'border-border-light hover:bg-surface-tertiary flex items-center justify-between gap-2 rounded-xl border bg-transparent px-3 py-2 text-sm transition-colors',
+              'border-border-control hover:bg-surface-hover flex h-10 items-center justify-between gap-2 rounded-lg border bg-transparent px-3 text-sm transition-colors sm:min-w-[7.75rem]',
+              'disabled:cursor-not-allowed disabled:opacity-50 disabled:hover:bg-transparent',
+              disabledFillClasses,
             )}
           >
-            <span className="font-medium">
+            <span className="whitespace-nowrap">
               {selectedRoleInfo?.name || localize('com_ui_select')}
             </span>
             <ChevronDown className="text-text-secondary h-4 w-4" aria-hidden="true" />
@@ -97,6 +104,8 @@ export default function AccessRolesPicker({
         }
         items={dropdownItems}
         className="w-[min(17.5rem,90vw)]"
+        portal={menuContainer != null}
+        portalElement={menuContainer}
       />
     </div>
   );

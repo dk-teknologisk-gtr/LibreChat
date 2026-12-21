@@ -1,9 +1,20 @@
-import { useCallback, useEffect, useRef } from 'react';
+import { useEffect, useRef } from 'react';
 import { useStore, useSetAtom } from 'jotai';
-import { Constants, EModelEndpoint, isAssistantsEndpoint } from 'librechat-data-provider';
-import type { TMessage } from 'librechat-data-provider';
+import { useQueryClient } from '@tanstack/react-query';
+import { Constants, EModelEndpoint, isRetiredEndpoint } from 'librechat-data-provider';
 import type { TAskFunction, TRegenerateFunction } from '../../core';
 import type { ChatTurnsParams, TurnServices } from './host';
+import {
+  buildTurn,
+  resolveSender,
+  resolveTurnCode,
+  createRegenerate,
+  shownTurnMessages,
+  isSubmittableMessage,
+  isInlineablePastedText,
+  markComposerFilesTaken,
+  hasPendingAssistantParent,
+} from '../../core';
 import {
   getReasoningStateKey,
   pendingQuotesByConvoId,
@@ -11,14 +22,17 @@ import {
   pendingReasoningOverrideFamily,
 } from '../composer';
 import {
-  buildTurn,
-  createRegenerate,
-  isSubmittableMessage,
-  hasPendingAssistantParent,
-} from '../../core';
-import { submissionStartFamily, showStopButtonByIndex } from '../generation';
+  submissionStartFamily,
+  showStopButtonByIndex,
+  launchedConversationFamily,
+} from '../generation';
+import { exceedsInlinePasteLimit } from '../../core/turns/size';
 import { revealedQueuedTurnFamily } from '../steer/atoms';
+import { siblingIdxFamily, siblingKey } from '../thread';
+import { resolveSubmittedReasoning } from './reasoning';
+import { activeUsageResponseIdFamily } from '../usage';
 import { isSubmittingFamily } from '../submission';
+import { isHistoryRevalidating } from './guards';
 
 /**
  * Submits and regenerates turns for one pane: refuses a send the chat cannot take yet, drains
@@ -34,7 +48,7 @@ export function useTurns(
     getMessages,
     setMessages,
     isSubmitting,
-    latestMessage,
+    getLatestMessage,
     setSubmission,
     setConversation,
     conversation: immutableConversation,
@@ -42,6 +56,7 @@ export function useTurns(
   services: TurnServices,
 ): { ask: TAskFunction; regenerate: TRegenerateFunction } {
   const store = useStore();
+  const queryClient = useQueryClient();
   const setIsSubmitting = useSetAtom(isSubmittingFamily(index));
   const setSubmissionStart = useSetAtom(submissionStartFamily(index));
   const setShowStopButton = useSetAtom(showStopButtonByIndex(index));
@@ -54,7 +69,7 @@ export function useTurns(
    * send lock shared by `useSteering` and `useQueueDrain`.
    *
    * Released on every commit that is not submitting rather than only on a `true -> false`
-   * transition: a start that never flips `isSubmitting` here (Assistants set it from the SSE
+   * transition: a start that never flips `isSubmitting` here (it can be set from the SSE
    * handler, and a start that fails outright never sets it at all) would otherwise latch the
    * composer shut for good.
    */
@@ -64,34 +79,6 @@ export function useTurns(
       askInFlightRef.current = false;
     }
   });
-
-  /**
-   * Reads and resets one per-conversation composer queue (manual skills, quoted excerpts) in a
-   * single synchronous store pass, so an item queued between here and the submission is never
-   * lost into a reset atom.
-   */
-  const drain = useCallback(
-    (family: typeof pendingQuotesByConvoId, convoId: string): string[] => {
-      const items = store.get(family(convoId));
-      if (items.length > 0) {
-        store.set(family(convoId), []);
-      }
-      return items;
-    },
-    [store],
-  );
-
-  const drainPendingReasoning = useCallback(
-    (stateKey: string): TMessage['reasoningOverride'] => {
-      const reasoningAtom = pendingReasoningOverrideFamily(stateKey);
-      const reasoningOverride = store.get(reasoningAtom);
-      if (reasoningOverride != null) {
-        store.set(reasoningAtom, undefined);
-      }
-      return reasoningOverride;
-    },
-    [store],
-  );
 
   const ask: TAskFunction = (
     {
@@ -142,9 +129,24 @@ export function useTurns(
       return false;
     }
 
+    if (!regenerateShaped && overrideFiles == null && files != null) {
+      for (const file of files.values()) {
+        if (file.progress < 1 && !isInlineablePastedText(file)) {
+          return false;
+        }
+      }
+    }
+
     /** The builder resolves `promptPrefix` on its copy; the pane's conversation stays as is. */
     const conversation = immutableConversation == null ? null : { ...immutableConversation };
-    const codeDecision = services.resolveCode(conversation);
+    if (
+      isRetiredEndpoint(conversation?.endpoint) ||
+      isRetiredEndpoint(conversation?.endpointType) ||
+      services.canSubmit?.(conversation) === false
+    ) {
+      return false;
+    }
+    const codeDecision = resolveTurnCode(services.readCodeInputs(), conversation);
     if (codeDecision == null) {
       logger.warn('[useTurns] Refusing to send without an available code workspace');
       return false;
@@ -177,12 +179,13 @@ export function useTurns(
     if (
       isExistingConversation &&
       overrideMessages == null &&
-      services.isHistoryRevalidating(conversationId)
+      isHistoryRevalidating(queryClient, conversationId)
     ) {
       logger.warn('[useTurns] Refusing to send while conversation history revalidates');
       return false;
     }
 
+    const latestMessage = getLatestMessage();
     if (isContinued && !latestMessage) {
       console.error('cannot continue AI message without latestMessage!');
       return false;
@@ -196,47 +199,36 @@ export function useTurns(
       return false;
     }
 
-    setShowStopButton(false);
-
     const convoKey = conversationId ?? Constants.NEW_CONVO;
     const endpointsConfig = services.getEndpointsConfig();
-    /**
-     * Manual skills: an explicit `overrideManualSkills` wins (regenerate and resubmit replay the
-     * original user message's picks); a regenerate, continue or edit without one sends none and
-     * leaves the compose-time queue alone; a fresh submit drains the queue into the message.
-     */
+    // Read the staged context now; only consume it once the whole send is accepted.
     const replaysTurn = regenerateShaped || isContinued || isEdited;
-    const manualSkills =
-      overrideManualSkills ?? (replaysTurn ? [] : drain(pendingManualSkillsByConvoId, convoKey));
-    /**
-     * Quoted excerpts resolve like manual skills, but are skipped entirely for Assistants
-     * endpoints: those bypass the server's quote merge, so the quote UI is hidden there and a
-     * selection queued on another endpoint must not ride along. The queue is left untouched so
-     * it survives a switch back.
-     */
-    let quotes: string[] = [];
-    if (!isAssistantsEndpoint(endpoint)) {
-      quotes = overrideQuotes ?? (replaysTurn ? [] : drain(pendingQuotesByConvoId, convoKey));
-    }
-    let reasoningOverride = overrideReasoning ?? undefined;
-    const reasoningStateKey = getReasoningStateKey(conversationId, index);
-    const drainedReasoning = overrideReasoning === undefined && !replaysTurn;
-    if (drainedReasoning) {
-      reasoningOverride = drainPendingReasoning(reasoningStateKey);
-    }
-    const stagedReasoning = reasoningOverride;
+    const skillsAtom = pendingManualSkillsByConvoId(convoKey);
+    const quotesAtom = pendingQuotesByConvoId(convoKey);
+    const takeSkills = !replaysTurn && overrideManualSkills == null;
+    const takeQuotes = !replaysTurn && overrideQuotes == null;
+    const manualSkills = overrideManualSkills ?? (takeSkills ? store.get(skillsAtom) : []);
+    const quotes = overrideQuotes ?? (takeQuotes ? store.get(quotesAtom) : []);
+    const reasoningAtom = pendingReasoningOverrideFamily(
+      getReasoningStateKey(conversationId, index),
+    );
+    const takeReasoning = overrideReasoning === undefined && !replaysTurn;
+    const stagedReasoning = takeReasoning ? store.get(reasoningAtom) : undefined;
+    let reasoningOverride = overrideReasoning ?? stagedReasoning;
+    let keepReasoning = false;
     if (reasoningOverride != null) {
-      const resolved = services.resolveReasoning({
+      const resolved = resolveSubmittedReasoning({
+        queryClient,
+        agentsMap: services.agentsMap,
         endpoint,
         conversation,
         endpointsConfig,
         reasoningOverride,
+        drainedReasoning: takeReasoning,
+        stagedReasoning,
       });
       reasoningOverride = resolved.reasoningOverride;
-      /** Refused only because the catalog is not loaded yet: put a drained choice back. */
-      if (resolved.retryable && drainedReasoning && stagedReasoning != null) {
-        store.set(pendingReasoningOverrideFamily(reasoningStateKey), stagedReasoning);
-      }
+      keepReasoning = resolved.restoreStaged;
     }
 
     const turn = buildTurn({
@@ -270,14 +262,30 @@ export function useTurns(
       user: services.user,
       isTemporary: services.isTemporary,
       ephemeralAgent: services.getEphemeralAgent(convoKey),
-      getSender: services.getSender,
+      getSender: (endpointOption) =>
+        resolveSender(endpointOption, endpointsConfig, services.modelSpecs),
       userKey: endpoint !== EModelEndpoint.agents ? services.getUserKey() : undefined,
       manualSkills,
       quotes,
       reasoningOverride,
       code: codeDecision.code,
     });
-    const { submission, currentMsg, initialResponse, submissionMessages, fileEffects } = turn;
+    const { submission, currentMsg, initialResponse, fileEffects } = turn;
+    if (fileEffects?.canceledUploadIds?.length && exceedsInlinePasteLimit(submission)) {
+      services.notifyPasteTooLarge?.();
+      return false;
+    }
+
+    if (takeSkills && manualSkills.length > 0) {
+      store.set(skillsAtom, []);
+    }
+    if (takeQuotes && quotes.length > 0) {
+      store.set(quotesAtom, []);
+    }
+    if (stagedReasoning != null && !keepReasoning) {
+      store.set(reasoningAtom, undefined);
+    }
+    setShowStopButton(false);
     conversationId = turn.conversationId;
     logger.log('message_state', initialResponse);
 
@@ -285,7 +293,17 @@ export function useTurns(
       services.openNewChat(turn.newChatPath);
     }
     if (fileEffects != null && setFiles) {
+      markComposerFilesTaken([
+        ...(fileEffects.canceledUploadIds ?? []),
+        ...(fileEffects.replacedFileIds ?? []),
+      ]);
       services.releaseFiles(fileEffects.submittedFileIds);
+      if (fileEffects.canceledUploadIds?.length) {
+        services.cancelUploads?.(fileEffects.canceledUploadIds);
+      }
+      if (fileEffects.replacedFileIds?.length) {
+        services.discardFiles?.(fileEffects.replacedFileIds);
+      }
       if (fileEffects.clearComposer) {
         setFiles(new Map());
         services.clearFilesToDelete();
@@ -298,13 +316,14 @@ export function useTurns(
 
     /** Bound before the optimistic tail is published, not after the first provider event: a
      *  waiting request already owns a turn even when no usage exists. */
-    services.bindResponse(conversationId ?? Constants.NEW_CONVO, initialResponse.messageId);
+    store.set(
+      activeUsageResponseIdFamily(conversationId ?? Constants.NEW_CONVO),
+      initialResponse.messageId,
+    );
 
-    if (turn.regenerateShaped) {
-      setMessages([...submissionMessages, initialResponse]);
-      services.focusResponse(initialResponse.parentMessageId);
-    } else {
-      setMessages([...submissionMessages, currentMsg, initialResponse]);
+    setMessages(shownTurnMessages(turn));
+    if (turn.regenerateShaped && initialResponse.parentMessageId != null) {
+      store.set(siblingIdxFamily(siblingKey(initialResponse.parentMessageId)), 0);
     }
 
     /** Carries the submitted choice through the first saved-chat event instead of re-deriving
@@ -320,7 +339,7 @@ export function useTurns(
      *  the whole window it has to cover. */
     askInFlightRef.current = true;
     setSubmissionStart(Date.now());
-    services.bindLaunch(submission.conversation, index);
+    store.set(launchedConversationFamily(index), submission.conversation);
     setSubmission(submission);
     logger.dir('message_stream', {
       conversationId,

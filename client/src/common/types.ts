@@ -1,13 +1,15 @@
-import { RefObject } from 'react';
 import { isEphemeralAgentId } from 'librechat-data-provider';
 import type {
   TOptions,
   TAskProps,
   TAskFunction,
   PaneOptionSettings,
+  MessageAudioProps,
   NewConversationParams,
+  NewConversationOptions,
 } from '@librechat/chat/react';
 import type { UseMutationResult } from '@tanstack/react-query';
+import type { MessageIconData } from '@librechat/chat/react';
 import type { ExtendedFile } from '@librechat/chat';
 import type * as t from 'librechat-data-provider';
 import type { LucideIcon } from 'lucide-react';
@@ -26,20 +28,6 @@ export interface ConfigFieldDetail {
   sensitive?: boolean;
 }
 
-export type CodeBarProps = {
-  lang: string;
-  error?: boolean;
-  plugin?: boolean;
-  blockIndex?: number;
-  allowExecution?: boolean;
-  codeRef: RefObject<HTMLElement>;
-};
-
-export enum PromptsEditorMode {
-  SIMPLE = 'simple',
-  ADVANCED = 'advanced',
-}
-
 export enum STTEndpoints {
   browser = 'browser',
   external = 'external',
@@ -49,13 +37,6 @@ export enum TTSEndpoints {
   browser = 'browser',
   external = 'external',
 }
-
-export type AssistantListItem = {
-  id: string;
-  name: string;
-  metadata: t.Assistant['metadata'];
-  model: string;
-};
 
 export type GenericSetter<T> = (value: T | ((currentValue: T) => T)) => void;
 
@@ -68,7 +49,7 @@ export type LocalizeFunction = (
 
 export type ChatFormValues = { text: string };
 
-export { mainTextareaId } from '@librechat/chat';
+export { mainTextareaId, composerTextareaId } from '@librechat/chat';
 export const globalAudioId = 'global-audio';
 
 export type NavLink = {
@@ -77,6 +58,13 @@ export type NavLink = {
   icon: LucideIcon | React.FC;
   Component?: React.ComponentType;
   onClick?: (e?: React.MouseEvent) => void;
+  /** The action leaves the page it is on, so an editor with unsaved edits is asked first. */
+  navigates?: boolean;
+  /** Whether the section's workspace page draws the header bar its search and actions sit in.
+   *  A section with neither passes `false`, so the page has no empty strip above it, and
+   *  anything it does put in those slots renders in place. A phone keeps the bar regardless,
+   *  because the sidebar toggle lives there. */
+  bar?: boolean;
   variant?: 'default' | 'ghost';
   disabled?: boolean;
   id: string;
@@ -111,24 +99,6 @@ export type ActionAuthForm = {
   token_exchange_method: t.TokenExchangeMethodEnum;
 };
 
-export type ActionWithNullableMetadata = Omit<t.Action, 'metadata'> & {
-  metadata: t.ActionMetadata | null;
-};
-
-export type AssistantPanelProps = {
-  index?: number;
-  action?: ActionWithNullableMetadata;
-  actions?: t.Action[];
-  assistant_id?: string;
-  activePanel?: string;
-  endpoint: t.AssistantsEndpoint;
-  version: number | string;
-  documentsMap: Map<string, t.AssistantDocument> | null;
-  setAction: React.Dispatch<React.SetStateAction<t.Action | undefined>>;
-  setCurrentAssistantId: React.Dispatch<React.SetStateAction<string | undefined>>;
-  setActivePanel: React.Dispatch<React.SetStateAction<Panel>>;
-};
-
 export type AgentPanelProps = {
   index?: number;
   agent_id?: string;
@@ -148,6 +118,7 @@ export type AgentPanelProps = {
 
 export interface MCPServerInfo {
   serverName: string;
+  dbId?: string;
   tools: t.AgentToolType[];
   isConfigured: boolean;
   isConnected: boolean;
@@ -156,6 +127,8 @@ export interface MCPServerInfo {
   /** True when tools can only be discovered with live chat request fields. */
   requestScoped?: boolean;
   consumeOnly?: boolean;
+  support_contact?: t.SupportContact;
+  owner_contact?: t.MCPServerOwnerContact;
   metadata: t.TPlugin;
 }
 
@@ -172,6 +145,8 @@ export type AgentPanelContextType = {
   setActivePanel: React.Dispatch<React.SetStateAction<Panel>>;
   setCurrentAgentId: React.Dispatch<React.SetStateAction<string | undefined>>;
   agent_id?: string;
+  /** Runs `start` once the chat it opens is in view: the host closes the mobile drawer first. */
+  revealChat: (start: () => void) => void;
   startupConfig?: t.TStartupConfig | null;
   agentsConfig?: t.TAgentsEndpoint | null;
   endpointsConfig?: t.TEndpointsConfig | null;
@@ -238,6 +213,7 @@ export type TSettingsProps = TBaseSettingsProps & {
 
 export type TModels = {
   models: string[];
+  modelLabels?: Record<string, string>;
   showAbove?: boolean;
   popover?: boolean;
 };
@@ -266,51 +242,10 @@ export type TGenButtonProps = {
   onClick: TOnClick;
 };
 
-/**
- * Stable context object passed from non-memo'd wrapper components (Message, MessageContent)
- * to memo'd inner components (MessageRender, ContentRender) via props.
- *
- * This avoids subscribing to ChatContext inside memo'd components, which would bypass React.memo
- * and cause unnecessary re-renders when `isSubmitting` changes during streaming.
- *
- * The `isSubmitting` property should use a getter backed by a ref so it returns the current
- * value at call-time (for callback guards) without being a reactive dependency.
- */
-export type TMessageChatContext = {
-  ask: TAskFunction;
-  index: number;
-  regenerate: (message: t.TMessage, options?: { addedConvo?: t.TConversation | null }) => void;
-  conversation: t.TConversation | null;
-  /** Getter backed by a ref, for reads at call time. Rendering reads the row's
-   *  `latestMessageId` prop, which its comparator gates on the row's relation. */
-  readonly latestMessageId: string | undefined;
-  /** Getter backed by a ref, for reads at call time (see `latestMessageId`). */
-  readonly latestMessageDepth: number | undefined;
-  handleContinue: (e: React.MouseEvent<HTMLButtonElement>) => void;
-  /** Resolved once per chat from `interface.feedback`; false until the config loads */
-  feedbackEnabled: boolean;
-  /** Should be a getter backed by a ref — reads current value without triggering re-renders */
-  readonly isSubmitting: boolean;
-};
+export type { TMessageChatContext } from '@librechat/chat/react';
+export type { TMessageProps } from '@librechat/chat/react';
 
-export type TMessageProps = {
-  conversation?: t.TConversation | null;
-  messageId?: string | null;
-  message?: t.TMessage;
-  messagesTree?: t.TMessage[];
-  currentEditId: string | number | null;
-  isSearchView?: boolean;
-  siblingIdx?: number;
-  siblingCount?: number;
-  setCurrentEditId?: React.Dispatch<React.SetStateAction<string | number | null>> | null;
-  setSiblingIdx?: ((value: number) => void | React.Dispatch<React.SetStateAction<number>>) | null;
-};
-
-export type TMessageIcon = { endpoint?: string | null; isCreatedByUser?: boolean } & Pick<
-  t.TConversation,
-  'modelLabel'
-> &
-  Pick<t.TMessage, 'model' | 'iconURL'>;
+export type TMessageIcon = MessageIconData;
 
 export type TInitialProps = {
   text: string;
@@ -370,7 +305,7 @@ export type TAuthContext = {
   isAuthenticated: boolean;
   isAuthReady: boolean;
   error: string | undefined;
-  login: (data: t.TLoginUser) => void;
+  login: (data: t.TLoginUser) => void | Promise<void>;
   logout: (redirect?: string) => void;
   completeAuthentication: (token: string, user: t.TUser) => void;
   setError: React.Dispatch<React.SetStateAction<string | undefined>>;
@@ -390,21 +325,7 @@ export type TAuthConfig = {
   optional?: boolean;
 };
 
-export type IconProps = Pick<t.TMessage, 'isCreatedByUser' | 'model'> &
-  Pick<t.TConversation, 'chatGptLabel' | 'modelLabel'> & {
-    size?: number;
-    button?: boolean;
-    iconURL?: string;
-    message?: boolean;
-    className?: string;
-    iconClassName?: string;
-    endpoint?: t.EModelEndpoint | string | null;
-    endpointType?: t.EModelEndpoint | null;
-    endpointsConfig?: t.TEndpointsConfig | null;
-    assistantName?: string;
-    agentName?: string;
-    error?: boolean;
-  };
+export type { IconProps } from '@librechat/chat/components';
 
 export type Option = Record<string, unknown> & {
   label?: string;
@@ -418,28 +339,14 @@ export type VoiceOption = {
   label: string;
 };
 
-export type TMessageAudio = {
-  isLast?: boolean;
-  index: number;
-  messageId: string;
-  content: string;
-  className?: string;
-  renderButton?: (props: {
-    onClick: (e?: React.MouseEvent<HTMLButtonElement>) => void;
-    title: string;
-    icon: React.ReactNode;
-    isActive?: boolean;
-    isVisible?: boolean;
-    isDisabled?: boolean;
-    className?: string;
-  }) => React.ReactNode;
-};
+export type TMessageAudio = MessageAudioProps;
 
 export type OptionWithIcon = Option & { icon?: React.ReactNode };
 export type DropdownValueSetter = (value: string | Option | OptionWithIcon) => void;
 export type MentionOption = OptionWithIcon & {
   type: string;
   value: string;
+  endpoint?: string;
   description?: string;
 };
 export type PromptOption = MentionOption & {
@@ -460,7 +367,7 @@ export type TLoginLayoutContext = {
   setHeaderText: React.Dispatch<React.SetStateAction<string>>;
 };
 
-export type ConvoGenerator = (params: NewConversationParams) => void | t.TConversation;
+export type ConvoGenerator = (params: NewConversationOptions) => void | t.TConversation;
 
 export type { TResData, TBaseResData, TFinalResData } from '@librechat/chat';
 
@@ -477,8 +384,18 @@ declare global {
        *  composer reserves the footer bar's band on its first frame. */
       hasConfiguredFooter?: boolean;
       /** The deployment's `interface.landingFooter`, so the welcome screen does
-       *  not paint a footer the config is about to remove. */
-      landingFooter?: boolean;
+       *  not paint a footer the config is about to remove or move. */
+      landingFooter?: boolean | 'composer';
+      /** The deployment's enforced `interface.sidebarPresentation`, so the
+       *  first frame matches the configured layout before `/api/config` answers. */
+      sidebarPresentation?: 'panel' | 'workspace';
+      /** The deployment's enforced `interface.sidebarLabels`, so the rail width
+       *  matches the configured layout before `/api/config` answers. */
+      sidebarLabels?: boolean;
+      /** The deployment's `interface.logo.url` and `darkUrl`, so a cold-loaded
+       *  sign-in page paints the configured logo, not the bundled one. */
+      logoUrl?: string;
+      logoDarkUrl?: string;
     };
   }
 }

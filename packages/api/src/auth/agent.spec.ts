@@ -8,10 +8,14 @@ jest.mock('node:dns', () => {
 
 import dns from 'node:dns';
 import http from 'node:http';
+import { once } from 'node:events';
+import { fetch } from 'undici';
 import type { AxiosRequestConfig } from 'axios';
 import type { LookupFunction } from 'node:net';
 import {
   createSSRFSafeAgents,
+  createSSRFSafeProxyAgent,
+  createSSRFSafeNodeProxyAgent,
   createSSRFSafeUndiciConnect,
   applySSRFSafeAgentIfDirect,
 } from './agent';
@@ -77,6 +81,18 @@ describe('createSSRFSafeAgents', () => {
     expect(internal.createConnection).toBeInstanceOf(Function);
   });
 
+  it('blocks a translated private literal before dialing a redirect target', () => {
+    const dial = jest.spyOn(httpAgentPrototype, 'createConnection').mockReturnValue({});
+    const agents = createSSRFSafeAgents(null, null, { blockLiteralHosts: true });
+    const internal = agents.httpAgent as unknown as {
+      createConnection: (options: Record<string, unknown>) => unknown;
+    };
+    expect(() => internal.createConnection({ host: '::ffff:0:a00:1', port: 80 })).toThrow(
+      expect.objectContaining({ code: 'ESSRF' }),
+    );
+    expect(dial).not.toHaveBeenCalled();
+  });
+
   it('should scope allowedAddresses by the request port in the HTTP agent lookup', async () => {
     mockDnsResult('10.0.0.5', 4);
     let lookupError: NodeJS.ErrnoException | null = null;
@@ -98,6 +114,164 @@ describe('createSSRFSafeAgents', () => {
 
     expect(lookupError).toBeTruthy();
     expect(lookupError!.code).toBe('ESSRF');
+  });
+});
+
+describe('createSSRFSafeNodeProxyAgent', () => {
+  it('falls back to an approved address and rejects private DNS answers before contacting the proxy', async () => {
+    const targets: string[] = [];
+    const proxy = http.createServer();
+    proxy.on('connect', (request, socket) => {
+      targets.push(request.url ?? '');
+      if (targets.length === 1) {
+        socket.end('HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n');
+        return;
+      }
+      socket.write('HTTP/1.1 200 Connection Established\r\n\r\n');
+      socket.once('data', () => {
+        socket.end('HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n');
+      });
+    });
+    proxy.listen(0, '127.0.0.1');
+    await once(proxy, 'listening');
+    const address = proxy.address();
+    if (address == null || typeof address === 'string') throw new Error('Missing proxy address');
+    const agent = createSSRFSafeNodeProxyAgent(`http://127.0.0.1:${address.port}`);
+    const request = () =>
+      new Promise<number | undefined>((resolve, reject) => {
+        http
+          .get('http://ocr.example.com/files', { agent }, (response) => {
+            response.resume();
+            resolve(response.statusCode);
+          })
+          .once('error', reject);
+      });
+    try {
+      mockDnsAllResult([
+        { address: '2001:4860:4860::8888', family: 6 },
+        { address: '8.8.8.8', family: 4 },
+      ]);
+      await expect(request()).resolves.toBe(204);
+      expect(targets).toEqual(['[2001:4860:4860::8888]:80', '8.8.8.8:80']);
+
+      mockDnsAllResult([{ address: '10.1.2.3', family: 4 }]);
+      await expect(request()).rejects.toMatchObject({ code: 'ESSRF' });
+      expect(targets).toEqual(['[2001:4860:4860::8888]:80', '8.8.8.8:80']);
+    } finally {
+      agent.destroy();
+      await new Promise<void>((resolve) => proxy.close(() => resolve()));
+      mockedDnsLookup.mockReset();
+    }
+  });
+});
+
+describe('createSSRFSafeProxyAgent', () => {
+  it('tunnels to the checked IP and blocks private resolutions before contacting the proxy', async () => {
+    const targets: string[] = [];
+    const proxy = http.createServer();
+    proxy.on('connect', (req, socket) => {
+      targets.push(req.url ?? '');
+      const status = targets.length === 1 ? '502 Bad Gateway' : '403 Forbidden';
+      socket.end(`HTTP/1.1 ${status}\r\nContent-Length: 0\r\n\r\n`);
+    });
+    proxy.listen(0, '127.0.0.1');
+    await once(proxy, 'listening');
+    const address = proxy.address();
+    if (address == null || typeof address === 'string') throw new Error('Missing proxy address');
+    const agent = createSSRFSafeProxyAgent(`http://127.0.0.1:${address.port}`, undefined);
+    try {
+      const origin = 'https://user-instance.openai.azure.com';
+      mockDnsAllResult([
+        { address: '2001:4860:4860::8888', family: 6 },
+        { address: '8.8.8.8', family: 4 },
+      ]);
+      await expect(fetch(origin, { dispatcher: agent, redirect: 'error' })).rejects.toThrow();
+      expect(targets).toEqual(['[2001:4860:4860::8888]:443', '8.8.8.8:443']);
+      expect(mockedDnsLookup).toHaveBeenCalledWith(
+        'user-instance.openai.azure.com',
+        { all: true },
+        expect.any(Function),
+      );
+
+      mockDnsAllResult([{ address: '10.1.2.3', family: 4 }]);
+      await expect(fetch(origin, { dispatcher: agent, redirect: 'error' })).rejects.toMatchObject({
+        cause: expect.objectContaining({ code: 'ESSRF' }),
+      });
+      expect(targets).toEqual(['[2001:4860:4860::8888]:443', '8.8.8.8:443']);
+    } finally {
+      await agent.destroy();
+      proxy.close();
+      await once(proxy, 'close');
+    }
+  });
+
+  it.each(['cancel', 'deadline'])('bounds CONNECT retries by the %s signal', async (mode) => {
+    const controller = new AbortController();
+    let connections = 0;
+    let closed = 0;
+    const sockets = new Set<import('node:stream').Duplex>();
+    const proxy = http.createServer();
+    proxy.on('connect', (_request, socket) => {
+      connections++;
+      sockets.add(socket);
+      socket.on('end', () => socket.end());
+      socket.on('close', () => {
+        sockets.delete(socket);
+        closed++;
+      });
+      if (mode === 'cancel') {
+        controller.abort();
+      } else if (connections === 1) {
+        const reply = setTimeout(() => {
+          socket.end('HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n');
+        }, 100);
+        socket.on('close', () => clearTimeout(reply));
+      }
+      // Drain the socket so the server observes a client-side disconnect while it withholds a reply.
+      socket.resume();
+    });
+    proxy.listen(0, '127.0.0.1');
+    await once(proxy, 'listening');
+    const address = proxy.address();
+    if (address == null || typeof address === 'string') throw new Error('Missing proxy address');
+    const agent = createSSRFSafeProxyAgent(
+      `http://127.0.0.1:${address.port}`,
+      undefined,
+      { headersTimeout: mode === 'deadline' ? 175 : 1000 },
+      controller.signal,
+    );
+    try {
+      mockDnsAllResult([
+        { address: '8.8.8.8', family: 4 },
+        { address: '8.8.4.4', family: 4 },
+        { address: '9.9.9.9', family: 4 },
+      ]);
+      await expect(
+        fetch('https://user-instance.openai.azure.com', {
+          dispatcher: agent,
+          signal: controller.signal,
+        }),
+      ).rejects.toThrow();
+      // No third tunnel can start. Cancellation stops after the in-flight tunnel.
+      expect(connections).toBe(mode === 'cancel' ? 1 : 2);
+      await new Promise<void>((resolve, reject) => {
+        const poll = setInterval(() => {
+          if (closed !== connections) return;
+          clearInterval(poll);
+          clearTimeout(deadline);
+          resolve();
+        }, 5);
+        const deadline = setTimeout(() => {
+          clearInterval(poll);
+          reject(new Error('CONNECT remained open after cancellation'));
+        }, 700);
+      });
+    } finally {
+      await agent.destroy();
+      for (const socket of sockets) socket.destroy();
+      proxy.close();
+      await once(proxy, 'close');
+    }
   });
 });
 
@@ -124,6 +298,47 @@ describe('createSSRFSafeUndiciConnect', () => {
 
     expect(result.err).toBeTruthy();
     expect(result.err!.code).toBe('ESSRF');
+  });
+
+  it.each(['::ffff:0:a9fe:a9fe', '0:0:0:0:ffff:0:169.254.169.254'])(
+    'blocks translated private DNS answer %s in single and all-address lookups',
+    async (address) => {
+      const connect = createSSRFSafeUndiciConnect();
+      for (const all of [false, true]) {
+        if (all) {
+          mockDnsAllResult([
+            { address: '2606:4700:4700::1111', family: 6 },
+            { address, family: 6 },
+          ]);
+        } else {
+          mockDnsResult(address, 6);
+        }
+        const error = await new Promise<NodeJS.ErrnoException | null>((resolve) => {
+          connect.lookup('translated.example.com', { all }, (err) => resolve(err));
+        });
+        expect(error?.code).toBe('ESSRF');
+      }
+    },
+  );
+
+  it('allows a translated public DNS answer', async () => {
+    mockDnsResult('::ffff:0:808:808', 6);
+    const connect = createSSRFSafeUndiciConnect();
+    const error = await new Promise<NodeJS.ErrnoException | null>((resolve) => {
+      connect.lookup('public.example.com', {}, (err) => resolve(err));
+    });
+    expect(error).toBeNull();
+  });
+
+  it('keeps translated DNS exemptions scoped to the connection port', async () => {
+    mockDnsResult('0:0:0:0:ffff:0:10.0.0.1', 6);
+    for (const port of ['8080', '8081']) {
+      const connect = createSSRFSafeUndiciConnect(['[::ffff:0:a00:1]:8080'], port);
+      const error = await new Promise<NodeJS.ErrnoException | null>((resolve) => {
+        connect.lookup('translated.example.com', {}, (err) => resolve(err));
+      });
+      expect(error?.code ?? null).toBe(port === '8080' ? null : 'ESSRF');
+    }
   });
 
   it('lookup should allow public IPs', async () => {
@@ -440,6 +655,18 @@ describe('applySSRFSafeAgentIfDirect', () => {
     }
     expect(code).toBe('ESSRF');
   });
+
+  it.each(['::ffff:0:a00:1', '0:0:0:0:ffff:0:169.254.169.254'])(
+    'blocks translated private literal %s even with a configured proxy',
+    (address) => {
+      expect(() =>
+        applySSRFSafeAgentIfDirect(
+          { proxy: { host: '127.0.0.1', port: 8080 } },
+          `http://[${address}]/`,
+        ),
+      ).toThrow(expect.objectContaining({ code: 'ESSRF' }));
+    },
+  );
 
   it('exempts a literal private IP present in allowedAddresses', () => {
     const config: AxiosRequestConfig = {};

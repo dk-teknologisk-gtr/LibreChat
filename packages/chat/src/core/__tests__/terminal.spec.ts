@@ -1,9 +1,13 @@
-import type { TMessage, TSubmission } from 'librechat-data-provider';
+import { Constants } from 'librechat-data-provider';
+import type { TConversation, TMessage, TSubmission } from 'librechat-data-provider';
 import type { TerminalContext, StreamStatusResponse } from '../resumable';
 import {
   ResumableRun,
   handoffToReplacement,
+  withStatusDeadline,
   ResumableSubscription,
+  STATUS_READ_TIMEOUT_MS,
+  StatusReadTimeoutError,
   authorizeTerminalTeardown,
   reconcileGenerationLifecycle,
 } from '../resumable';
@@ -61,6 +65,24 @@ describe('authorizeTerminalTeardown', () => {
     );
   });
 
+  it('re-attaches instead of stranding the pane when the status read never answers', async () => {
+    const { ctx, fetchStatus, clock, host } = setup();
+    fetchStatus.mockReturnValue(new Promise<never>(() => undefined));
+    host.fetchStatus = withStatusDeadline(fetchStatus, clock.scheduler);
+    const authorized = authorizeTerminalTeardown(ctx, 'c-1', 'FINAL');
+    clock.advance(STATUS_READ_TIMEOUT_MS);
+    await expect(authorized).resolves.toBe(false);
+    expect(host.logger.warn).toHaveBeenCalledWith(
+      'ResumableSSE',
+      'Could not verify FINAL generation status',
+      expect.objectContaining({ error: expect.any(StatusReadTimeoutError) }),
+    );
+    clock.advance(250);
+    expect(host.subscribe).toHaveBeenCalledWith(
+      expect.objectContaining({ streamId: 'c-1', isResume: true, generationCreatedAt: 2000 }),
+    );
+  });
+
   it('hands a stale attachment to the newer epoch that owns the conversation', async () => {
     const { ctx, fetchStatus, host, run } = setup();
     fetchStatus.mockResolvedValue(replacement);
@@ -103,6 +125,37 @@ describe('handoffToReplacement', () => {
     ).resolves.toBe(false);
     expect(ctx.sub.run.replacementHandoff).toBe(false);
   });
+
+  it('adopts the saved conversation id and flushes pending deltas for a new-chat handoff', async () => {
+    const { ctx, host, run } = setup();
+    run.optimisticStreamIds.add('c-1');
+    const newSub = new ResumableSubscription(run, host, {
+      streamId: 'c-1',
+      submission,
+      isResume: false,
+      generationCreatedAt: 2000,
+      generationProtocolVersion: 2,
+    });
+    newSub.claim();
+
+    await expect(handoffToReplacement({ ...ctx, sub: newSub }, 'c-1', replacement)).resolves.toBe(
+      true,
+    );
+
+    const update = (host.pane.updateConversation as jest.Mock).mock.calls[0]?.[0] as (
+      current: TConversation | null,
+    ) => TConversation | null;
+    expect(update({ conversationId: Constants.NEW_CONVO } as TConversation)).toEqual({
+      conversationId: 'c-1',
+    });
+    expect(update({ conversationId: 'c-existing' } as TConversation)).toEqual({
+      conversationId: 'c-existing',
+    });
+    expect(host.events.flushPendingDeltas).toHaveBeenCalledTimes(1);
+    expect((host.events.flushPendingDeltas as jest.Mock).mock.invocationCallOrder[0]).toBeLessThan(
+      (host.events.clearStepMaps as jest.Mock).mock.invocationCallOrder[0],
+    );
+  });
 });
 
 describe('reconcileGenerationLifecycle', () => {
@@ -127,6 +180,29 @@ describe('reconcileGenerationLifecycle', () => {
       responseMessageId: 'r-1',
     });
     expect(run.reconnectAttempt).toBe(0);
+  });
+
+  it('keeps promoted steers out of the local sweep when the final payload was lost', async () => {
+    const { ctx, fetchStatus, host } = setup();
+    (host.cache.fetchMessages as jest.Mock).mockResolvedValue([]);
+    fetchStatus.mockResolvedValue({ active: false, generationProtocolVersion: 2 });
+    (host.steers.adoptPromoted as jest.Mock).mockReturnValue(['steer-1', 'client-1']);
+    const promotedSteers = [
+      {
+        steerId: 'steer-1',
+        clientSteerId: 'client-1',
+        receipt: { queuedTurnId: 'queued-turn-1' },
+      },
+    ] as unknown as NonNullable<
+      Parameters<typeof reconcileGenerationLifecycle>[1]['promotedSteers']
+    >;
+    await reconcileGenerationLifecycle(ctx, { terminalStatus: 'error', promotedSteers });
+
+    expect(host.steers.adoptPromoted).toHaveBeenCalledWith('c-1', promotedSteers);
+    expect(host.steers.convertLocalToQueued).toHaveBeenCalledWith(
+      'c-1',
+      expect.objectContaining({ excludeSteerIds: new Set(['steer-1', 'client-1']) }),
+    );
   });
 
   it('reports an error when history could not be read for a completed run', async () => {
@@ -157,5 +233,43 @@ describe('reconcileGenerationLifecycle', () => {
     expect(host.pane.publishRunEnd).toHaveBeenCalledWith(
       expect.objectContaining({ outcome: 'aborted' }),
     );
+  });
+});
+
+describe('withStatusDeadline', () => {
+  it('passes an answered read through and cancels its deadline', async () => {
+    const clock = createScheduler();
+    const status: StreamStatusResponse = { active: false, generationProtocolVersion: 2 };
+    const read = withStatusDeadline(jest.fn().mockResolvedValue(status), clock.scheduler);
+    await expect(read('c-1')).resolves.toBe(status);
+    expect(clock.pending()).toBe(0);
+  });
+
+  it('keeps a read rejected when its answer arrives after the deadline', async () => {
+    const clock = createScheduler();
+    let answer: (status: StreamStatusResponse) => void = () => undefined;
+    const read = withStatusDeadline(
+      jest.fn(
+        () =>
+          new Promise<StreamStatusResponse>((resolve) => {
+            answer = resolve;
+          }),
+      ),
+      clock.scheduler,
+    );
+    const pending = read('c-1');
+    clock.advance(STATUS_READ_TIMEOUT_MS - 1);
+    expect(clock.pending()).toBe(1);
+    clock.advance(1);
+    answer({ active: false, generationProtocolVersion: 2 });
+    await expect(pending).rejects.toBeInstanceOf(StatusReadTimeoutError);
+  });
+
+  it('passes a failed read through unchanged', async () => {
+    const clock = createScheduler();
+    const error = new Error('offline');
+    const read = withStatusDeadline(jest.fn().mockRejectedValue(error), clock.scheduler);
+    await expect(read('c-1')).rejects.toBe(error);
+    expect(clock.pending()).toBe(0);
   });
 });

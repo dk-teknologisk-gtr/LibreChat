@@ -6,6 +6,7 @@ import type {
   TEphemeralAgent,
   ChatTransport,
   ChatTransportRequest,
+  LocalizedLocaleInput,
 } from 'librechat-data-provider';
 import type { NewConversationParams } from '@librechat/chat/react';
 import type { SetStateAction, Dispatch } from 'react';
@@ -23,7 +24,7 @@ import type {
   EnqueueAgentQueuedTurnRequest,
 } from '~/data-provider';
 import type { MessagesEditing } from '~/Providers/MessagesViewContext';
-import type { Artifact, PtcTrace } from '~/common';
+import type { Artifact } from '~/common';
 
 export type {
   ChatContract,
@@ -72,6 +73,8 @@ export type ChatConfig = {
   loaded?: boolean;
   /** Whether the deployment tracks token balances, refreshed after each turn. */
   balanceEnabled?: boolean;
+  /** Whether a conversation may open beside the main one; off until the deployment has answered. */
+  sideChat?: boolean;
 };
 
 /** The signed-in account, as far as the chat reads it. */
@@ -97,6 +100,8 @@ export type ChatSettings = {
   resetVisibleArtifacts: () => void;
   /** Whether composer text and attachments are kept as drafts across navigation. */
   saveDrafts: boolean;
+  /** Resolved UI locale candidates for display-only localized config values. */
+  lang?: LocalizedLocaleInput;
   /** Whether new turns are sent as a temporary chat that the server does not retain. */
   isTemporary: boolean;
   /** Turns temporary chat on or off for the next conversation. */
@@ -131,14 +136,6 @@ export type PaneConversation = {
   conversationId: string | null;
 };
 
-/** The assistants abort route and the run it stops. */
-export type AbortRunRequest = {
-  /** The assistants endpoint whose `/abort` route owns the run. */
-  endpoint: string;
-  /** `conversationId:responseMessageId` of the run to stop. */
-  abortKey: string;
-};
-
 /**
  * The wire the chat runs over, supplied by the host: starting a turn, streaming it, stopping
  * it, and steering or queueing behind it. A host that substitutes its own (a test, another
@@ -148,10 +145,7 @@ export type AbortRunRequest = {
  * AI SDK: `ChatTransport`, widened by the control requests a resumable, steerable run needs.
  */
 export interface Transport {
-  /**
-   * The stream side for one bearer token: `send` streams a turn that carries its own response
-   * (Assistants), `reconnectToStream` attaches to a generation running on the server.
-   */
+  /** Connects to a running generation for this bearer token. */
   stream: (auth: { token?: string }) => ChatTransport;
   /**
    * POSTs a turn to a resumable generation route. Resolves to the start response, which names
@@ -160,8 +154,6 @@ export interface Transport {
   start: (request: ChatTransportRequest, options?: { signal?: AbortSignal }) => Promise<unknown>;
   /** Stops a resumable generation; the stream then reports the abort. AI SDK: `stop`. */
   abort: (params: AbortStreamParams) => Promise<AbortStreamResponse>;
-  /** Stops an Assistants run, which has no resumable generation to address. */
-  abortRun: (request: AbortRunRequest, auth: { token?: string }) => Promise<Response>;
   /** Queues a message for injection into the running generation. */
   steer: (params: SteerMessageParams) => Promise<SteerMessageResponse>;
   /** Withdraws a steer that has not been injected yet. */
@@ -187,7 +179,9 @@ export type {
   MessagePartsUser,
   MessagePartsToast,
   MessagePartMessage,
+  MessagePartsImageProps,
   MessagePartsMarkdownProps,
+  MessagePartsFilePreviewProps,
   MessagePartsUserTextPreferences,
 } from '@librechat/chat/react';
 
@@ -213,8 +207,6 @@ export type MessagePartArtifactPanel = {
 /** The host members of parts the app still owns, whose types the app still owns too. */
 declare module '@librechat/chat/react' {
   interface MessagePartsHost {
-    /** Live inner-call trace of one programmatic tool call in one message. */
-    usePtcTrace: (messageId: string, toolCallId: string) => PtcTrace;
     /** The artifact panel, scoped to one artifact. */
     useArtifactPanel: (artifactId: string) => MessagePartArtifactPanel;
     /** Steers sent to a conversation that the server has not confirmed yet. */

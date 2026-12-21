@@ -38,7 +38,12 @@ import type {
   ConversationMethods,
   SubagentTaskResultClaim,
 } from '@librechat/data-schemas';
-import type { TSubagentActivityConfig, TSteerAppliedEvent, Agents } from 'librechat-data-provider';
+import type {
+  TSubagentActivityConfig,
+  TMessageContentParts,
+  TSteerAppliedEvent,
+  Agents,
+} from 'librechat-data-provider';
 import type { BaseMessage, StoredMessage } from '@librechat/agents/langchain/messages';
 import type { ScheduledMCPIdentity } from 'librechat-data-provider';
 import type {
@@ -47,12 +52,19 @@ import type {
   SubagentActivitySubscription,
   SubagentActivityTerminalStatus,
 } from './subagentActivity';
+import type {
+  ChildGeneration,
+  ChildGenerationFinal,
+  ChildGenerationHost,
+} from './subagentGeneration';
 import type { SubagentTaskControlTransport } from './subagentTaskRouting';
+import type { RunContext, RunTrigger } from '~/agents/authority/trigger';
 import type { RequestScopedMCPConnectionStore } from '~/mcp/types';
 import type { UsageMetadata } from '~/stream/interfaces/IJobStore';
 import type { HostSubagentTaskConfig } from './subagentDelivery';
 import type { ActivitySnapshot, ActivityTree } from './digest';
 import type { AppliedSubagentSteer } from './activity';
+import type { AgentUsage } from '~/insights/runs';
 import {
   SubagentPublicRecorder,
   SUBAGENT_ACTIVITY_LIMITS,
@@ -65,21 +77,53 @@ import {
   controlFingerprint,
   SubagentTaskOwnerUnavailableError,
 } from './subagentTaskRouting';
+import {
+  getWorkspaceDispatchLease,
+  withDetachedWorkspaceDispatch,
+} from '~/stream/internal/providerLease';
 import { boundSubagentActivityUpdate, SubagentActivityStream } from './subagentActivity';
 import { createSubagentAttemptKey, createSubagentThreadId } from './subagentThreadIds';
+import { SubagentContentJournal, subagentContentFrame } from './subagentContent';
 import { describeErrorCauses, describeStackFrames } from './failures/subagent';
 import { ActivityRecorder, activityTreeFromProjection } from './digest';
 import { runWithDetachedSubagentUsage } from './subagentTaskContext';
 import { SUBAGENT_COMPLETION_DELIVERY } from './subagentDelivery';
+import { withDetachedTelemetry } from '~/protection/detached';
+import { captureTrigger } from '~/agents/authority/trigger';
 import { createConcurrencyLimiter } from '~/utils/promise';
-import { SubagentContentJournal } from './subagentContent';
+import { WorkspaceToolHttpError } from '~/code/workspace';
 import { retainMCPRequestContext } from '~/mcp/request';
 import { getSafeErrorMetadata } from '~/utils/errors';
+import { recordPayload } from '~/telemetry/memory';
 import { InMemoryEventTransport } from '~/stream';
 import { aggregateEmittedUsage } from './usage';
 
 const SCOPE_VERSION = 1;
 const DEFAULT_MAX_THREAD_DEPTH = 1;
+const CANCELLED_TASK_TEXT = 'Subagent task was cancelled.';
+/** MongoDB refuses a document over 16 MiB. A result row's large fields are budgeted against
+ *  this, leaving room for the rest of the document. */
+const MAX_RESULT_DOCUMENT_BYTES = 15 * 1024 * 1024;
+
+/** What a child streamed, with its serialized size measured once. */
+type StreamedContent = { parts: TMessageContentParts[]; bytes: number };
+
+/**
+ * The streamed content, when the row can hold it beside the fields it must carry. The content
+ * is the optional one: a row that would outgrow the document keeps its text, transcript and
+ * projection and leaves the content off, so a large child never loses its result to it.
+ */
+function contentWithinDocument(
+  content: StreamedContent | undefined,
+  ...siblings: Array<string | undefined>
+): TMessageContentParts[] | undefined {
+  if (content == null) return undefined;
+  let used = content.bytes;
+  for (const sibling of siblings) {
+    if (sibling != null) used += Buffer.byteLength(sibling, 'utf8');
+  }
+  return used <= MAX_RESULT_DOCUMENT_BYTES ? content.parts : undefined;
+}
 const DEFAULT_LEASE_TTL_MS = 30_000;
 const DEFAULT_LEASE_HEARTBEAT_MS = 10_000;
 const DEFAULT_OWNER_DRAIN_TIMEOUT_MS = 45_000;
@@ -165,6 +209,8 @@ interface PreparedThread {
   /** Stable source-occurrence time shared by first delivery and every replay. */
   taskCreatedAt: number;
   userMessageId?: string;
+  /** The message the task's input row hangs under: the thread's latest result, or the root. */
+  userParentMessageId?: string;
   replay?: {
     status: 'completed' | 'error' | 'cancelled';
     content: string;
@@ -176,8 +222,10 @@ interface PreparedThread {
 }
 
 interface HostSubagentTaskStartRequest extends SubagentTaskStartRequest {
+  agentUsage?: AgentUsage;
   requestScopedConnections?: RequestScopedMCPConnectionStore;
   scheduleMCPIdentity?: ScheduledMCPIdentity | null;
+  trigger?: RunTrigger;
   completionDelivery?: typeof SUBAGENT_COMPLETION_DELIVERY;
 }
 
@@ -234,6 +282,8 @@ interface TaskThreadLease {
   /** Resolves only after child persistence and lease cleanup finish. */
   execution?: Promise<void>;
   content?: SubagentContentJournal;
+  /** The child's resumable stream, when one could be opened. */
+  generation?: ChildGeneration;
   publishAppliedSteer?: (data: Omit<TSteerAppliedEvent, 'index'>, timestamp: string) => void;
   /** Ordered observational tail; canonical child settlement never awaits it. */
   activityTail?: Promise<void>;
@@ -250,6 +300,7 @@ interface TaskThreadLease {
   shared?: {
     token: string;
     lost: boolean;
+    released?: true;
     /** Epoch ms this lease is durable until, advanced only by a confirmed renewal. */
     expiresAt: number;
     heartbeat?: ReturnType<typeof setInterval>;
@@ -284,6 +335,9 @@ async function settleActivityWithin(operation: Promise<void>, timeoutMs: number)
 
 export interface SubagentThreadTaskStoreOptions extends InMemorySubagentTaskStoreOptions {
   activity?: Partial<TSubagentActivityConfig>;
+  /** Opens a resumable generation job for each child run. Without it, or with
+   * `activity.generationJobs` off, a child has only its activity feed. */
+  childGenerations?: ChildGenerationHost;
   maxThreadDepth?: number;
   leaseTtlMs?: number;
   leaseHeartbeatMs?: number;
@@ -319,6 +373,12 @@ export interface SubagentThreadTaskStoreOptions extends InMemorySubagentTaskStor
 export interface SubagentTaskWakeupRegistration {
   /** Host-captured generation origin, never inferred from conversation history. */
   scheduleMCPIdentity?: ScheduledMCPIdentity | null;
+  /**
+   * What the task keeps of the run that started it: its subject and where it began. From
+   * the context the host built for that run, never from the task's own request. Absent for
+   * a task an interactive chat started.
+   */
+  trigger?: RunTrigger;
   userId: string;
   parentConversationId: string;
   parentMessageId: string;
@@ -391,22 +451,26 @@ function durableMessageTime(message: Pick<IMessage, 'createdAt'>, missingMessage
   return value;
 }
 
-function assertParentPersistence(
-  value: unknown,
+type ParentConversation = Pick<IConversation, 'conversationId' | 'user' | 'tenantId'>;
+
+type ParentPersistence = Promise<{
+  message?: Pick<IMessage, 'messageId' | 'conversationId'> | null;
+  conversation?: ParentConversation | { message: string } | null;
+}>;
+
+const parentPersistenceFailed = new SubagentThreadPublicError('Parent thread is unavailable.');
+
+function isParentConversation(
+  conversation: ParentConversation | { message: string } | null | undefined,
   scope: SubagentThreadScope,
-): asserts value is { message: { messageId: string; conversationId: string } } {
-  const message =
-    value != null && typeof value === 'object'
-      ? (value as { message?: unknown }).message
-      : undefined;
-  if (
-    message == null ||
-    typeof message !== 'object' ||
-    !isNonEmptyString((message as { messageId?: unknown }).messageId) ||
-    (message as { conversationId?: unknown }).conversationId !== scope.parentConversationId
-  ) {
-    throw new Error('The parent message was not persisted.');
-  }
+): boolean {
+  return (
+    conversation != null &&
+    'conversationId' in conversation &&
+    conversation.conversationId === scope.parentConversationId &&
+    conversation.user === scope.userId &&
+    matchesTenant(conversation.tenantId, scope.tenantId)
+  );
 }
 
 function selectLatestBranch(messages: ThreadMessage[]): ThreadMessage[] {
@@ -487,9 +551,12 @@ function serializeTranscript(
   if (resultMessages == null) {
     return undefined;
   }
+  const started = performance.now();
   const storedResult = mapChatMessagesToStoredMessages(resultMessages);
   const storedResultJson = JSON.stringify(storedResult);
-  if (Buffer.byteLength(storedResultJson, 'utf8') > MAX_TRANSCRIPT_BYTES) {
+  const resultBytes = Buffer.byteLength(storedResultJson);
+  recordPayload('child_transcript_result', resultBytes, performance.now() - started);
+  if (resultBytes > MAX_TRANSCRIPT_BYTES) {
     throw new SubagentThreadPublicError(
       'Subagent thread transcript is too large to persist safely.',
     );
@@ -542,8 +609,11 @@ function serializeTranscript(
       });
     }
   }
+  const rowStarted = performance.now();
   const messagesJson = JSON.stringify(messages);
-  if (Buffer.byteLength(messagesJson, 'utf8') > MAX_TRANSCRIPT_BYTES) {
+  const rowBytes = Buffer.byteLength(messagesJson);
+  recordPayload('child_transcript_row', rowBytes, performance.now() - rowStarted);
+  if (rowBytes > MAX_TRANSCRIPT_BYTES) {
     throw new SubagentThreadPublicError(
       'Subagent thread transcript is too large to persist safely.',
     );
@@ -725,7 +795,12 @@ export class SubagentThreadTaskStore extends InMemorySubagentTaskStore {
   private controlPersistenceStopping = false;
   private controlCommandAdmissionClosed = false;
 
-  private readonly parentPersistence = new Map<string, Promise<unknown>>();
+  private readonly parentPersistence = new Map<string, Promise<void>>();
+  private readonly requestParentPersistence = new WeakMap<
+    RequestScopedMCPConnectionStore,
+    Map<string, Promise<void>>
+  >();
+
   private readonly maxThreadDepth: number;
   private readonly leaseTtlMs: number;
   private readonly leaseHeartbeatMs: number;
@@ -753,6 +828,7 @@ export class SubagentThreadTaskStore extends InMemorySubagentTaskStore {
   private readonly cancelUnroutedTask?: SubagentThreadTaskStoreOptions['cancelUnroutedTask'];
   private readonly onTaskPrepared?: SubagentThreadTaskStoreOptions['onTaskPrepared'];
   private readonly onTaskSettled?: SubagentThreadTaskStoreOptions['onTaskSettled'];
+  private readonly childGenerations?: ChildGenerationHost;
   /** Tasks whose completion wake-up was registered; only they announce settlement. */
   private readonly wakeupTaskIds = new Set<string>();
   private taskControlTransport?: SubagentTaskControlTransport;
@@ -804,6 +880,7 @@ export class SubagentThreadTaskStore extends InMemorySubagentTaskStore {
     this.cancelUnroutedTask = options.cancelUnroutedTask;
     this.onTaskPrepared = options.onTaskPrepared;
     this.onTaskSettled = options.onTaskSettled;
+    this.childGenerations = options.childGenerations;
   }
 
   /** Receives payload-free authoritative transitions from the SDK task store. */
@@ -1198,12 +1275,15 @@ export class SubagentThreadTaskStore extends InMemorySubagentTaskStore {
     ) {
       return;
     }
-    const timer = setTimeout(() => {
-      this.controlPersistenceRetryTimers.delete(key);
-      void this.flushControlReceipts(scopeId, taskId).catch((error) => {
-        logger.warn('[subagentThreads] Failed to retry child control receipts', error);
-      });
-    }, this.controlReceiptRetryMs);
+    const timer = setTimeout(
+      withDetachedTelemetry(() => {
+        this.controlPersistenceRetryTimers.delete(key);
+        void this.flushControlReceipts(scopeId, taskId).catch((error) => {
+          logger.warn('[subagentThreads] Failed to retry child control receipts', error);
+        });
+      }, 'subagent'),
+      this.controlReceiptRetryMs,
+    );
     this.controlPersistenceRetryTimers.set(key, timer);
   }
 
@@ -1571,29 +1651,59 @@ export class SubagentThreadTaskStore extends InMemorySubagentTaskStore {
     });
   }
 
-  /** Gates child creation on the ordinary parent write without retaining request state. */
-  registerParentPersistence(scopeId: string, persistence: Promise<unknown>): void {
+  /** Gates preparation on the parent write, scoped to the request when one is available. */
+  registerParentPersistence(
+    scopeId: string,
+    persistence: ParentPersistence,
+    existing?: ParentConversation | null,
+    context?: RequestScopedMCPConnectionStore,
+  ): void {
     const scope = parseScope(scopeId);
-    const gate = Promise.resolve(persistence).then((result) => {
-      assertParentPersistence(result, scope);
-      return result;
-    });
-    this.parentPersistence.set(scopeId, gate);
-    void gate
-      .then(() => {
-        if (this.parentPersistence.get(scopeId) === gate) {
-          this.parentPersistence.delete(scopeId);
+    // A failed metadata update does not make a previously loaded, eligible parent disappear.
+    const knownParent = isParentConversation(existing, scope);
+    const gate = persistence.then(
+      ({ message, conversation }) => {
+        if (
+          !isNonEmptyString(message?.messageId) ||
+          message?.conversationId !== scope.parentConversationId ||
+          (!knownParent && !isParentConversation(conversation, scope))
+        ) {
+          throw parentPersistenceFailed;
         }
-      })
-      .catch(() => undefined);
+      },
+      () => {
+        throw parentPersistenceFailed;
+      },
+    );
+    let gates = this.parentPersistence;
+    if (context != null) {
+      gates = this.requestParentPersistence.get(context) ?? new Map();
+      this.requestParentPersistence.set(context, gates);
+    }
+    gates.set(scopeId, gate);
+    void gate.then(
+      () => {
+        if (gates.get(scopeId) === gate) {
+          gates.delete(scopeId);
+        }
+      },
+      () => undefined,
+    );
   }
 
   override start(request: SubagentTaskStartRequest): SubagentTaskStartResult {
     if (request.subagentKind !== 'agent' && request.subagentKind !== 'graph') {
       throw new Error('Subagent task kind must be agent or graph.');
     }
+    const parent = getWorkspaceDispatchLease();
+    if (parent?.canDispatch() === false) {
+      throw new WorkspaceToolHttpError('generation_lease_unavailable');
+    }
     const scope = parseScope(request.scopeId);
-    const parentReady = this.parentPersistence.get(request.scopeId);
+    const context = (request as HostSubagentTaskStartRequest).requestScopedConnections;
+    const parentReady = (
+      context == null ? this.parentPersistence : this.requestParentPersistence.get(context)
+    )?.get(request.scopeId);
     const requestedThreadId = request.threadId?.trim();
     const isContinuation = requestedThreadId != null && requestedThreadId !== '';
     const idempotencyKey = request.idempotencyKey.trim();
@@ -1619,15 +1729,15 @@ export class SubagentThreadTaskStore extends InMemorySubagentTaskStore {
     }
 
     let started: SubagentTaskStartResult;
+    const releaseUsage = (request as HostSubagentTaskStartRequest).agentUsage?.hold();
     let executionStarted = false;
     let releaseContext: (() => void) | undefined;
     try {
-      const context = (request as HostSubagentTaskStartRequest).requestScopedConnections;
       if (context) releaseContext = retainMCPRequestContext(context);
       started = super.start({
         ...request,
         threadId,
-        run: (runtime: SubagentTaskRuntime) => {
+        run: withDetachedTelemetry((runtime: SubagentTaskRuntime) => {
           executionStarted = true;
           if (releaseContext) {
             runtime.signal.addEventListener('abort', releaseContext, { once: true });
@@ -1690,6 +1800,12 @@ export class SubagentThreadTaskStore extends InMemorySubagentTaskStore {
                 );
               }
               const preparedThread = prepared;
+              lease.generation = await this.openGeneration(
+                scope,
+                request,
+                runtime.taskId,
+                preparedThread,
+              );
               const recorder = this.trackActivity(request.scopeId, runtime.taskId);
               let activitySequence = 0;
               const append = this.methods.appendSubagentContentBatch;
@@ -1764,6 +1880,8 @@ export class SubagentThreadTaskStore extends InMemorySubagentTaskStore {
                 forwardProgress(activityEvent);
                 const sequence = activityEvent.activitySequence;
                 lease.content?.record(activityEvent, sequence);
+                const frame = subagentContentFrame(activityEvent);
+                if (frame != null) lease.generation?.emit(frame);
                 if (activityEvent.phase === 'steer_applied') {
                   publicRecorder.steer(activityEvent.data as TSteerAppliedEvent);
                 } else {
@@ -1877,8 +1995,24 @@ export class SubagentThreadTaskStore extends InMemorySubagentTaskStore {
                   publish(activityEvent);
                 },
               };
-              const result = await runWithDetachedSubagentUsage(detachedUsage, () =>
-                request.run(activityRuntime, preparedThread.initialMessages),
+              let completed = false;
+              const ownsLease = () =>
+                this.activeThreads.get(lockKey) === lease &&
+                lease.shared != null &&
+                !lease.shared.lost &&
+                !lease.shared.released &&
+                Date.now() < lease.shared.expiresAt;
+              const canDetach = () =>
+                !runtime.signal.aborted && parent?.canDispatchDetached() !== false;
+              const result = await withDetachedWorkspaceDispatch(
+                {
+                  canDispatch: () => !lease.settling && ownsLease() && canDetach(),
+                  canDispatchDetached: () => (completed || ownsLease()) && canDetach(),
+                },
+                () =>
+                  runWithDetachedSubagentUsage(detachedUsage, () =>
+                    request.run(activityRuntime, preparedThread.initialMessages),
+                  ),
               );
               if (runtime.signal.aborted) {
                 throw runtime.signal.reason ?? new Error('Subagent task was cancelled.');
@@ -1890,20 +2024,32 @@ export class SubagentThreadTaskStore extends InMemorySubagentTaskStore {
               }
               lease.settling = true;
               await this.closeContent(lease);
-              await this.persistResult(
-                scope,
-                request,
-                runtime.taskId,
-                prepared,
-                result,
-                detachedUsage,
-                lease.content?.throughSequence,
-                appliedSteers,
-                publicRecorder.snapshot(),
-              );
+              await this.settleGeneration(lease, false, async () => {
+                const content = await this.persistResult(
+                  scope,
+                  request,
+                  runtime.taskId,
+                  preparedThread,
+                  result,
+                  detachedUsage,
+                  lease.content?.throughSequence,
+                  appliedSteers,
+                  publicRecorder.snapshot(),
+                  this.generationContent(lease),
+                );
+                return this.generationFinal(request, runtime.taskId, preparedThread, {
+                  text: result.content,
+                  content,
+                });
+              });
+              completed = ownsLease();
               activityTerminal = 'completed';
               return result;
             } catch (error) {
+              // No child was prepared; failure persistence would probe for a thread that never started.
+              if (error === parentPersistenceFailed) {
+                throw error;
+              }
               /** A replay is already terminal in Mongo. A temporary wakeup-queue
                * outage must not overwrite that canonical result with a new error. */
               if (prepared?.replay != null) {
@@ -1915,22 +2061,33 @@ export class SubagentThreadTaskStore extends InMemorySubagentTaskStore {
               const terminalTask = this.get(request.scopeId, runtime.taskId);
               if (runtime.signal.aborted && terminalTask?.status === 'cancelled') {
                 activityTerminal = 'cancelled';
-                if (mayPersist) {
-                  await this.persistCancellation(
-                    scope,
-                    threadId,
-                    request,
-                    runtime.taskId,
-                    detachedUsage,
-                    lease.content?.throughSequence,
-                    publicRecorder.snapshot(),
-                  ).catch((persistError) => {
+                await this.settleGeneration(lease, true, async () => {
+                  if (!mayPersist) return null;
+                  try {
+                    const written = await this.persistCancellation(
+                      scope,
+                      threadId,
+                      request,
+                      runtime.taskId,
+                      detachedUsage,
+                      lease.content?.throughSequence,
+                      publicRecorder.snapshot(),
+                      this.generationContent(lease),
+                    );
+                    return written == null
+                      ? null
+                      : this.generationFinal(request, runtime.taskId, prepared, {
+                          text: CANCELLED_TASK_TEXT,
+                          content: written.content,
+                        });
+                  } catch (persistError) {
                     logger.error(
                       '[subagentThreads] Failed to persist child-thread cancellation',
                       persistError,
                     );
-                  });
-                }
+                    return null;
+                  }
+                });
                 throw error;
               }
               logger.error('[subagentThreads] Child-thread execution failed', {
@@ -1943,23 +2100,35 @@ export class SubagentThreadTaskStore extends InMemorySubagentTaskStore {
                 causes: describeErrorCauses(error),
                 frames: describeStackFrames(error),
               });
-              if (mayPersist) {
-                await this.persistFailure(
-                  scope,
-                  threadId,
-                  request,
-                  runtime.taskId,
-                  error,
-                  detachedUsage,
-                  lease.content?.throughSequence,
-                  publicRecorder.snapshot(),
-                ).catch((persistError) => {
+              await this.settleGeneration(lease, false, async () => {
+                if (!mayPersist) return null;
+                try {
+                  const written = await this.persistFailure(
+                    scope,
+                    threadId,
+                    request,
+                    runtime.taskId,
+                    error,
+                    detachedUsage,
+                    lease.content?.throughSequence,
+                    publicRecorder.snapshot(),
+                    this.generationContent(lease),
+                  );
+                  return written == null
+                    ? null
+                    : this.generationFinal(request, runtime.taskId, prepared, {
+                        text: safeErrorMessage(error),
+                        failed: true,
+                        content: written.content,
+                      });
+                } catch (persistError) {
                   logger.error(
                     '[subagentThreads] Failed to persist child-thread failure',
                     persistError,
                   );
-                });
-              }
+                  return null;
+                }
+              });
               throw new Error(publicFailureDetail(error));
             } finally {
               if (prepared != null) {
@@ -1975,6 +2144,10 @@ export class SubagentThreadTaskStore extends InMemorySubagentTaskStore {
                 );
               }
               lease.publishAppliedSteer = undefined;
+              /** A job no path above ended is ended here, before the released lease lets a
+               * continuation open the thread's next one. Ending it twice is harmless. */
+              await lease.generation?.settle(true, async () => null).catch(() => undefined);
+              lease.generation = undefined;
               await this.stopAndReleaseSharedLease(scope, threadId, lease);
               if (this.activeThreads.get(lockKey) === lease) {
                 this.activeThreads.delete(lockKey);
@@ -1986,14 +2159,16 @@ export class SubagentThreadTaskStore extends InMemorySubagentTaskStore {
             () => undefined,
           );
           lease.execution = settlement;
-          if (!releaseContext) return execution;
+          if (!releaseContext && !releaseUsage) return execution;
           return execution.finally(() => {
+            releaseUsage?.();
             if (releaseContext) runtime.signal.removeEventListener('abort', releaseContext);
             releaseContext?.();
           });
-        },
+        }, 'subagent'),
       });
     } catch (error) {
+      releaseUsage?.();
       releaseContext?.();
       if (ownsLease && this.activeThreads.get(lockKey) === lease) {
         this.activeThreads.delete(lockKey);
@@ -2003,13 +2178,17 @@ export class SubagentThreadTaskStore extends InMemorySubagentTaskStore {
 
     if (started.accepted && started.isNew) {
       lease.taskId = started.task.taskId;
-      if (releaseContext) {
+      if (releaseContext || releaseUsage) {
         // The SDK skips run() if cancellation wins before its launch microtask.
         queueMicrotask(() => {
-          if (!executionStarted) releaseContext?.();
+          if (!executionStarted) {
+            releaseUsage?.();
+            releaseContext?.();
+          }
         });
       }
     } else {
+      releaseUsage?.();
       releaseContext?.();
       if (ownsLease && this.activeThreads.get(lockKey) === lease) {
         this.activeThreads.delete(lockKey);
@@ -2022,6 +2201,108 @@ export class SubagentThreadTaskStore extends InMemorySubagentTaskStore {
    * Reconstruct only the trusted owner identity carried by the opaque task scope
    * so tenant-isolated database reads and lazy child initialization do not depend
    * on request AsyncLocalStorage remaining alive after the parent turn returns. */
+  /** Opens the child's resumable stream once its thread and input row are durable. A stream
+   * that cannot be opened is not an error: the child runs and persists without one. */
+  private async openGeneration(
+    scope: SubagentThreadScope,
+    request: SubagentTaskStartRequest,
+    taskId: string,
+    prepared: PreparedThread,
+  ): Promise<ChildGeneration | undefined> {
+    if (
+      this.childGenerations == null ||
+      !this.activityOptions.generationJobs ||
+      prepared.userMessageId == null
+    ) {
+      return undefined;
+    }
+    try {
+      const generation = await this.childGenerations.open({
+        userId: scope.userId,
+        threadId: prepared.conversation.conversationId,
+        taskId,
+        parentConversationId: scope.parentConversationId,
+        ...(prepared.conversation.agent_id == null
+          ? {}
+          : { agentId: prepared.conversation.agent_id }),
+        sender: request.subagentType,
+        userMessage: {
+          messageId: prepared.userMessageId,
+          parentMessageId: prepared.userParentMessageId ?? Constants.NO_PARENT,
+          text: request.input,
+        },
+      });
+      return generation ?? undefined;
+    } catch (error) {
+      logger.warn('[subagentThreads] Failed to open the child stream', error);
+      return undefined;
+    }
+  }
+
+  /** Runs the task's own persistence, inside the stream's terminal claim when it has one. */
+  private async settleGeneration(
+    lease: TaskThreadLease,
+    aborted: boolean,
+    persist: () => Promise<ChildGenerationFinal | null>,
+  ): Promise<void> {
+    if (lease.generation == null) {
+      await persist();
+      return;
+    }
+    await lease.generation.settle(aborted, persist);
+  }
+
+  /**
+   * What the child streamed, in the shape every agent message stores, so its result row reads
+   * like one. Left off when there was no stream, nothing was streamed, or it would outgrow the
+   * row's budget: the row then keeps only its text and projection, as before.
+   */
+  private generationContent(lease: TaskThreadLease): StreamedContent | undefined {
+    const limit = this.activityOptions.generationContentBytes;
+    const parts = lease.generation?.content().filter((part) => part != null);
+    if (parts == null || parts.length === 0 || limit === 0) return undefined;
+    try {
+      const bytes = Buffer.byteLength(JSON.stringify(parts), 'utf8');
+      return bytes <= limit ? { parts, bytes } : undefined;
+    } catch {
+      return undefined;
+    }
+  }
+
+  /** The rows this task just wrote, as the stream's final event names them. */
+  private generationFinal(
+    request: SubagentTaskStartRequest,
+    taskId: string,
+    prepared: PreparedThread | undefined,
+    response: { text: string; failed?: boolean; content?: TMessageContentParts[] },
+  ): ChildGenerationFinal | null {
+    if (prepared == null) return null;
+    const threadId = prepared.conversation.conversationId;
+    const userMessageId = `${taskId}:user`;
+    return {
+      requestMessage: {
+        messageId: userMessageId,
+        parentMessageId: prepared.userParentMessageId ?? Constants.NO_PARENT,
+        conversationId: threadId,
+        text: request.input,
+        sender: 'User',
+        isCreatedByUser: true,
+      },
+      responseMessage: {
+        messageId: `${taskId}:assistant`,
+        parentMessageId: userMessageId,
+        conversationId: threadId,
+        sender: request.subagentType,
+        text: response.text,
+        content: response.content ?? [],
+        endpoint: EModelEndpoint.agents,
+        isCreatedByUser: false,
+        unfinished: false,
+        ...(response.failed === true ? { error: true } : {}),
+      },
+    };
+  }
+
   private runWithOwnerContext<T>(scope: SubagentThreadScope, run: () => Promise<T>): Promise<T> {
     return tenantStorage.run(
       {
@@ -3172,7 +3453,7 @@ export class SubagentThreadTaskStore extends InMemorySubagentTaskStore {
       return;
     }
     const heartbeat = () => {
-      if (shared.lost || shared.heartbeatInFlight != null) {
+      if (shared.lost || shared.released || shared.heartbeatInFlight != null) {
         return;
       }
       const renewal = (async () => {
@@ -3182,18 +3463,25 @@ export class SubagentThreadTaskStore extends InMemorySubagentTaskStore {
         } catch (error) {
           logger.warn('[subagentThreads] Failed to verify the child-thread owner', error);
         }
+        if (shared.released) return;
         if (!ownerActive) {
           const task = this.get(scopeId, lease.taskId);
           if (task?.status === 'running') {
             super.control(scopeId, lease.taskId, { action: 'cancel' });
           }
         }
-        if (!(await this.renewSharedLeaseFence(scope, threadId, lease))) {
+        const renewed = await this.renewSharedLeaseFence(scope, threadId, lease);
+        if (shared.released) return;
+        if (!renewed) {
           const task = this.get(scopeId, lease.taskId);
           if (task?.status === 'running') {
             super.control(scopeId, lease.taskId, { action: 'cancel' });
           }
+          return;
         }
+        /** The lease proves the child is alive; its stream's idle clock would otherwise
+         * advance through a long silent tool call. */
+        void lease.generation?.touch();
       })().finally(() => {
         if (shared.heartbeatInFlight === renewal) {
           shared.heartbeatInFlight = undefined;
@@ -3276,6 +3564,7 @@ export class SubagentThreadTaskStore extends InMemorySubagentTaskStore {
     if (shared == null) {
       return;
     }
+    shared.released = true;
     if (shared.heartbeat != null) {
       clearInterval(shared.heartbeat);
     }
@@ -3596,6 +3885,7 @@ export class SubagentThreadTaskStore extends InMemorySubagentTaskStore {
           'The child-thread input has no durable occurrence time.',
         ),
         userMessageId,
+        userParentMessageId: parentMessageId,
       };
     } catch (error) {
       if (sharedLeaseAcquired) {
@@ -3667,7 +3957,8 @@ export class SubagentThreadTaskStore extends InMemorySubagentTaskStore {
     contentThroughSequence?: number,
     appliedSteers?: readonly AppliedSubagentSteer[],
     observedActivity?: ReturnType<SubagentPublicRecorder['snapshot']>,
-  ): Promise<void> {
+    streamed?: StreamedContent,
+  ): Promise<TMessageContentParts[] | undefined> {
     if (prepared.userMessageId == null) {
       throw new Error('The child-thread input was not prepared.');
     }
@@ -3710,6 +4001,12 @@ export class SubagentThreadTaskStore extends InMemorySubagentTaskStore {
               activityProjection.truncated ||
               (!sourceTrusted && activityProjection.activity.length === 0),
           };
+    const content = contentWithinDocument(
+      streamed,
+      result.content,
+      subagentTranscript?.messagesJson,
+      subagentActivityProjection?.activityJson,
+    );
     const conversation = await this.requireCurrentConversation(
       scope,
       request,
@@ -3724,6 +4021,7 @@ export class SubagentThreadTaskStore extends InMemorySubagentTaskStore {
         parentMessageId: prepared.userMessageId,
         sender: request.subagentType,
         text: result.content,
+        ...(content == null ? {} : { content }),
         endpoint: EModelEndpoint.agents,
         isCreatedByUser: false,
         unfinished: false,
@@ -3751,6 +4049,7 @@ export class SubagentThreadTaskStore extends InMemorySubagentTaskStore {
       throw new Error('Unable to persist the child-thread result.');
     }
     await this.touchAfterMessage(scope, conversation.conversationId, taskId, 'completed');
+    return content;
   }
 
   private async persistFailure(
@@ -3762,12 +4061,16 @@ export class SubagentThreadTaskStore extends InMemorySubagentTaskStore {
     detachedUsage: UsageMetadata[],
     contentThroughSequence?: number,
     observedActivity?: ReturnType<SubagentPublicRecorder['snapshot']>,
-  ): Promise<void> {
+    streamed?: StreamedContent,
+  ): Promise<{ content?: TMessageContentParts[] } | null> {
     await this.flushControlReceiptsForSettlement(request.scopeId, taskId);
     const conversation = await this.currentConversation(scope, request, threadId);
     if (conversation == null || !(await this.taskInputExists(scope, threadId, taskId))) {
-      return;
+      return null;
     }
+    const activityJson = JSON.stringify(observedActivity?.activity ?? []);
+    const text = safeErrorMessage(error);
+    const content = contentWithinDocument(streamed, text, activityJson);
     const usage = this.aggregateDetachedUsage(detachedUsage);
     const savedFailure = await this.methods.saveMessage(
       { userId: scope.userId, ...retentionContext(conversation) },
@@ -3776,7 +4079,8 @@ export class SubagentThreadTaskStore extends InMemorySubagentTaskStore {
         conversationId: threadId,
         parentMessageId: `${taskId}:user`,
         sender: request.subagentType,
-        text: safeErrorMessage(error),
+        text,
+        ...(content == null ? {} : { content }),
         endpoint: EModelEndpoint.agents,
         isCreatedByUser: false,
         unfinished: false,
@@ -3789,7 +4093,7 @@ export class SubagentThreadTaskStore extends InMemorySubagentTaskStore {
         subagentActivityProjection: {
           taskId,
           version: 2 as const,
-          activityJson: JSON.stringify(observedActivity?.activity ?? []),
+          activityJson,
           truncated:
             observedActivity == null ||
             observedActivity.truncated ||
@@ -3812,6 +4116,7 @@ export class SubagentThreadTaskStore extends InMemorySubagentTaskStore {
       throw new Error('Unable to persist the child-thread failure.');
     }
     await this.touchAfterMessage(scope, threadId, taskId, 'failed');
+    return { ...(content == null ? {} : { content }) };
   }
 
   private async registerTaskWakeup(
@@ -3826,8 +4131,10 @@ export class SubagentThreadTaskStore extends InMemorySubagentTaskStore {
     ) {
       return;
     }
+    const { trigger } = request as HostSubagentTaskStartRequest;
     const admitted = await this.onTaskPrepared({
       scheduleMCPIdentity: (request as HostSubagentTaskStartRequest).scheduleMCPIdentity ?? null,
+      ...(trigger && { trigger }),
       userId: scope.userId,
       parentConversationId: scope.parentConversationId,
       parentMessageId: task.parentRunId,
@@ -3851,12 +4158,15 @@ export class SubagentThreadTaskStore extends InMemorySubagentTaskStore {
     detachedUsage: UsageMetadata[],
     contentThroughSequence?: number,
     observedActivity?: ReturnType<SubagentPublicRecorder['snapshot']>,
-  ): Promise<void> {
+    streamed?: StreamedContent,
+  ): Promise<{ content?: TMessageContentParts[] } | null> {
     await this.flushControlReceiptsForSettlement(request.scopeId, taskId);
     const conversation = await this.currentConversation(scope, request, threadId);
     if (conversation == null || !(await this.taskInputExists(scope, threadId, taskId))) {
-      return;
+      return null;
     }
+    const activityJson = JSON.stringify(observedActivity?.activity ?? []);
+    const content = contentWithinDocument(streamed, CANCELLED_TASK_TEXT, activityJson);
     const usage = this.aggregateDetachedUsage(detachedUsage);
     const savedCancellation = await this.methods.saveMessage(
       { userId: scope.userId, ...retentionContext(conversation) },
@@ -3865,7 +4175,8 @@ export class SubagentThreadTaskStore extends InMemorySubagentTaskStore {
         conversationId: threadId,
         parentMessageId: `${taskId}:user`,
         sender: request.subagentType,
-        text: 'Subagent task was cancelled.',
+        text: CANCELLED_TASK_TEXT,
+        ...(content == null ? {} : { content }),
         endpoint: EModelEndpoint.agents,
         isCreatedByUser: false,
         unfinished: false,
@@ -3877,7 +4188,7 @@ export class SubagentThreadTaskStore extends InMemorySubagentTaskStore {
         subagentActivityProjection: {
           taskId,
           version: 2 as const,
-          activityJson: JSON.stringify(observedActivity?.activity ?? []),
+          activityJson,
           truncated:
             observedActivity == null ||
             observedActivity.truncated ||
@@ -3900,6 +4211,7 @@ export class SubagentThreadTaskStore extends InMemorySubagentTaskStore {
       throw new Error('Unable to persist the child-thread cancellation.');
     }
     await this.touchAfterMessage(scope, threadId, taskId, 'cancelled');
+    return { ...(content == null ? {} : { content }) };
   }
 
   private async currentConversation(
@@ -4114,7 +4426,10 @@ export function createSubagentThreadTaskStore(
 }
 
 type CompletionWakeupStore = SubagentTaskStore &
-  Pick<SubagentThreadTaskStore, 'claimTask' | 'controlTask' | 'hasTasks' | 'listTasks'>;
+  Pick<
+    SubagentThreadTaskStore,
+    'claimTask' | 'controlTask' | 'hasTasks' | 'listTasks' | 'registerParentPersistence'
+  >;
 
 const completionWakeupStores = new WeakMap<SubagentThreadTaskStore, CompletionWakeupStore>();
 
@@ -4123,9 +4438,12 @@ function completionWakeupStore(
   identity?: ScheduledMCPIdentity,
   requestScopedConnections?: RequestScopedMCPConnectionStore,
   completionWakeups = true,
+  trigger?: RunTrigger,
+  agentUsage?: AgentUsage,
 ): CompletionWakeupStore {
   const captured = identity && Object.freeze(structuredClone(identity));
-  const cacheable = !captured && !requestScopedConnections && completionWakeups;
+  const cacheable =
+    !agentUsage && !captured && !trigger && !requestScopedConnections && completionWakeups;
   const existing = cacheable ? completionWakeupStores.get(store) : undefined;
   if (existing != null) {
     return existing;
@@ -4135,12 +4453,17 @@ function completionWakeupStore(
     start: (request) => {
       const hostRequest: HostSubagentTaskStartRequest = {
         ...request,
+        agentUsage,
         completionDelivery: completionWakeups ? SUBAGENT_COMPLETION_DELIVERY : undefined,
         requestScopedConnections,
         scheduleMCPIdentity: captured ?? null,
+        // Set here on every start, so nothing a task's request carries can take its place.
+        trigger,
       };
       return store.start(hostRequest);
     },
+    registerParentPersistence: (scopeId, persistence, existing) =>
+      store.registerParentPersistence(scopeId, persistence, existing, requestScopedConnections),
     get: (scopeId, taskId) => store.get(scopeId, taskId),
     list: (scopeId) => store.list(scopeId),
     claim: (scopeId, taskId) => store.claim(scopeId, taskId),
@@ -4160,17 +4483,22 @@ export function buildSubagentThreadTaskConfig(
   scope: Omit<SubagentThreadScope, 'version'>,
   options: {
     completionWakeups?: boolean;
+    agentUsage?: AgentUsage;
     scheduleMCPIdentity?: ScheduledMCPIdentity;
     requestScopedConnections?: RequestScopedMCPConnectionStore;
+    /** The context the host built for this run. Its tasks keep the run's trigger from it. */
+    runContext?: RunContext;
   } = {},
 ): HostSubagentTaskConfig {
   const taskStore =
-    options.completionWakeups === true || options.requestScopedConnections
+    options.completionWakeups === true || options.requestScopedConnections || options.agentUsage
       ? completionWakeupStore(
           store,
           options.scheduleMCPIdentity,
           options.requestScopedConnections,
           options.completionWakeups === true,
+          captureTrigger(options.runContext),
+          options.agentUsage,
         )
       : store;
   return {

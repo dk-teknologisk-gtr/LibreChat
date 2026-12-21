@@ -56,6 +56,7 @@ export const darkTheme: IThemeRGB = {
   'rgb-surface-overlay': '0 0 0', // #000 (black)
   'rgb-surface-media-overlay': '0 0 0', // #000 (black, over the user's media in both modes)
   'rgb-text-on-media': '255 255 255', // #fff (white)
+  'rgb-surface-media-chip': '0 0 0', // #000 (black), carried at 0.65 alpha
   'rgb-surface-submit': '4 120 87', // #047857 (green-700)
   'rgb-surface-submit-hover': '6 95 70', // #065f46 (green-800)
   'rgb-surface-destructive': '153 27 27', // #991b1b (red-800)
@@ -185,10 +186,10 @@ export const darkTheme: IThemeRGB = {
   'rgb-syntax-comment': '144 144 144', // #909090
   'rgb-syntax-meta': '166 166 166', // #a6a6a6
   'rgb-syntax-builtin': '233 149 12', // #e9950c
-  'rgb-syntax-keyword': '46 149 211', // #2e95d3
+  'rgb-syntax-keyword': '49 151 212', // #3197d4
   'rgb-syntax-string': '0 166 125', // #00a67d
-  'rgb-syntax-attr': '223 48 121', // #df3079
-  'rgb-syntax-title': '242 44 61', // #f22c3d
+  'rgb-syntax-attr': '230 94 151', // #e65e97
+  'rgb-syntax-title': '245 87 100', // #f55764
 
   /** Categorical series scale — the same eight hues stepped for the #212121
    *  surface: worst adjacent CVD ΔE 13.0, normal-vision ΔE 19.0, all ≥ 3:1.

@@ -1,11 +1,12 @@
 /**
  * @jest-environment jsdom
  */
-import { Constants, EModelEndpoint, type Agent } from 'librechat-data-provider';
+import { Constants, EModelEndpoint, bedrockInputParser } from 'librechat-data-provider';
 import type {
   AgentCreateParams,
   AgentUpdateParams,
   AgentModelParameters,
+  Agent,
 } from 'librechat-data-provider';
 import type { FieldNamesMarkedBoolean } from 'react-hook-form';
 import type { AgentForm } from '~/common';
@@ -279,6 +280,17 @@ describe('composeAgentUpdatePayload', () => {
     expect(payload.git_identity).toBeUndefined();
   });
 
+  it.each([true, false])('sends the text-only switch as %s', (textOnly) => {
+    const form = createForm();
+    form.text_only = textOnly;
+
+    const { payload } = composeAgentUpdatePayload(form, 'agent_123', undefined, {
+      instructionsPromptChanged: false,
+    });
+
+    expect(payload.text_only).toBe(textOnly);
+  });
+
   it('persists standalone skill authoring separately from catalog access', () => {
     const form = createForm();
     form.skills = [];
@@ -324,6 +336,45 @@ describe('composeAgentUpdatePayload', () => {
       );
       expect(payload.model_parameters).toEqual(form.model_parameters);
       expect(JSON.parse(JSON.stringify(payload)).model_parameters).toEqual(form.model_parameters);
+    },
+  );
+
+  it.each(['claude-sonnet-5', 'us.anthropic.claude-sonnet-5'])(
+    'preserves persisted Bedrock request fields on a name-only edit (%s)',
+    (model) => {
+      const form = createForm();
+      form.provider = EModelEndpoint.bedrock;
+      form.model = model;
+      form.name = 'Renamed';
+      const additionalModelRequestFields = {
+        thinking: { type: 'disabled' },
+        output_config: { effort: 'low' },
+        anthropic_beta: ['custom-beta'],
+      };
+      const stored = {
+        ...form.model_parameters,
+        maxContextTokens: 128000,
+        additionalModelRequestFields,
+      };
+      form.model_parameters = stored;
+
+      const { payload } = composeAgentUpdatePayload(
+        form,
+        'agent_123',
+        { endpointsConfig: {}, startupConfig: {} },
+        { instructionsPromptChanged: false },
+      );
+      const saved = JSON.parse(JSON.stringify(payload));
+      expect(saved.model_parameters).toHaveProperty(
+        'additionalModelRequestFields',
+        additionalModelRequestFields,
+      );
+      const parsed = bedrockInputParser.parse({ model, ...saved.model_parameters });
+      expect(parsed.additionalModelRequestFields).toMatchObject({
+        ...additionalModelRequestFields,
+        anthropic_beta: expect.arrayContaining(additionalModelRequestFields.anthropic_beta),
+      });
+      expect(stored.additionalModelRequestFields).toEqual(additionalModelRequestFields);
     },
   );
 
@@ -594,6 +645,23 @@ describe('persistAvatarChanges', () => {
     const callArgs = uploadAvatar.mock.calls[0][0];
     expect(callArgs.agent_id).toBe('agent_123');
     expect(callArgs.formData).toBeInstanceOf(FormData);
+  });
+
+  it('URI-encodes avatar filenames containing % for multer decoding', async () => {
+    const uploadAvatar = jest.fn().mockResolvedValue({} as Agent);
+    const file = new File(['avatar'], '50% logo.png', { type: 'image/png' });
+
+    const result = await persistAvatarChanges({
+      agentId: 'agent_123',
+      avatarActionState: 'upload',
+      avatarFile: file,
+      uploadAvatar,
+    });
+
+    expect(result).toBe(true);
+    const uploaded = uploadAvatar.mock.calls[0][0].formData.get('file') as File;
+    expect(uploaded.name).toBe(encodeURIComponent('50% logo.png'));
+    expect(decodeURIComponent(uploaded.name)).toBe('50% logo.png');
   });
 });
 

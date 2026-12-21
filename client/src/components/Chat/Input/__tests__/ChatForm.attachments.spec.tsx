@@ -10,18 +10,29 @@ import { HTML5Backend } from 'react-dnd-html5-backend';
 import { BrowserRouter as Router } from 'react-router-dom';
 import { FileContainer } from '@librechat/chat/components';
 import { pendingQuotesByConvoId } from '@librechat/chat/react';
-import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
-import { QueryKeys, FileSources, EModelEndpoint } from 'librechat-data-provider';
-import { render, screen, within, waitFor, fireEvent } from '@testing-library/react';
-import type { TFile, TFileUpload, TConversation } from 'librechat-data-provider';
+import { act, render, screen, within, waitFor, fireEvent } from '@testing-library/react';
+import { QueryKeys, FileSources, MutationKeys, EModelEndpoint } from 'librechat-data-provider';
+import {
+  QueryClient,
+  MutationObserver,
+  QueryClientProvider,
+  useQueryClient,
+} from '@tanstack/react-query';
+import type { TMessage, TFile, TFileUpload, TConversation } from 'librechat-data-provider';
 import type { ChatFormValues, TAskFunction } from '~/common';
 import type { TranslationKeys } from '~/hooks/useLocalize';
+import { createMessageCache } from '~/Providers/ChatHostContext';
 import { getDraft, getPendingDraftId, setDraft } from '~/utils';
 import { ChatContext, ChatFormProvider } from '~/Providers';
+import { startupConfig, stubRequests } from 'test/requests';
+import { TargetContext } from '~/Providers/TargetContext';
 import { AuthContextProvider } from '~/hooks/AuthContext';
 import { SteerHostTestProvider } from 'test/steerHost';
+import { startupConfigKey } from '~/data-provider';
 import ChatForm from '../ChatForm';
 import store from '~/store';
+
+stubRequests();
 
 const mockUpload = jest.fn();
 const mockAsk = jest.fn();
@@ -97,6 +108,8 @@ class StubImage {
 let commits = 0;
 
 function Harness() {
+  const queryClient = useQueryClient();
+  const messageCache = useMemo(() => createMessageCache(queryClient), [queryClient]);
   const [files, setFiles] = useAtom(filesFamily(0));
   const [isSubmitting, setIsSubmitting] = useAtom(isSubmittingFamily(0));
   /* ChatView owns this read and passes it in; the harness stands in for it. */
@@ -118,9 +131,20 @@ function Harness() {
         setFilesLoading,
         newConversation: () => undefined,
         handleStopGenerating: () => undefined,
-        stopGenerating: () => undefined,
-        getMessages: () => undefined,
-        setMessages: () => undefined,
+        stopGenerating: () => Promise.resolve(),
+        getMessages: (targetConversationId?: string | null) =>
+          messageCache.read(targetConversationId ?? conversation.conversationId ?? ''),
+        messagesKey: conversation.conversationId ?? '',
+        latestMessageId: undefined,
+        latestMessageDepth: undefined,
+        subscribeMessages: (onChange: () => void) =>
+          messageCache.subscribe(conversation.conversationId ?? '', onChange),
+        getMessagesRevision: () => messageCache.revision(conversation.conversationId ?? ''),
+        useLiveAttachments: () => ({}),
+        getMappingOptions: () => ({}),
+        feedbackEnabled: false,
+        setMessages: (messages: TMessage[]) =>
+          messageCache.write(conversation.conversationId ?? '', messages),
         ask: (...args: Parameters<TAskFunction>) => {
           const result = mockAsk(...args);
           if (result !== false) {
@@ -138,22 +162,33 @@ function Harness() {
         setOptionSettings: () => undefined,
         handleRegenerate: () => undefined,
         handleContinue: () => undefined,
-      }) as unknown as React.ContextType<typeof ChatContext>,
-    [files, setFiles, isSubmitting, setIsSubmitting],
+      }) satisfies React.ContextType<typeof ChatContext>,
+    [files, setFiles, isSubmitting, setIsSubmitting, messageCache],
   );
 
   return (
     <ChatFormProvider {...methods}>
       <ChatContext.Provider value={chatHelpers}>
-        <Profiler id="composer" onRender={() => (commits += 1)}>
-          <ChatForm
-            index={0}
-            isLandingPage={false}
-            speechSettingsInitialized={speechSettingsInitialized}
-            footerBelow={false}
-            centerFormOnLanding={false}
-          />
-        </Profiler>
+        <TargetContext.Provider
+          value={{
+            ready: true,
+            pending: false,
+            failed: false,
+            denied: false,
+            missing: false,
+            retry: () => {},
+          }}
+        >
+          <Profiler id="composer" onRender={() => (commits += 1)}>
+            <ChatForm
+              index={0}
+              isLandingPage={false}
+              speechSettingsInitialized={speechSettingsInitialized}
+              footerBelow={false}
+              centerFormOnLanding={false}
+            />
+          </Profiler>
+        </TargetContext.Provider>
       </ChatContext.Provider>
     </ChatFormProvider>
   );
@@ -165,7 +200,7 @@ function renderComposer({
   speechSettingsInitialized = false,
 }: { submitting?: boolean; quotes?: string[]; speechSettingsInitialized?: boolean } = {}) {
   const queryClient = new QueryClient({
-    defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
+    defaultOptions: { queries: { retry: false, staleTime: Infinity }, mutations: { retry: false } },
   });
   /* These interaction tests exercise the destination menu. Unified-mode control
    * behavior has its own focused coverage, so opt this harness into the legacy menu
@@ -173,11 +208,13 @@ function renderComposer({
   queryClient.setQueryData([QueryKeys.fileConfig], {
     endpoints: { default: { legacyFileUploadUX: true } },
   });
+  queryClient.setQueryData(startupConfigKey(true), startupConfig);
+  queryClient.setQueryData(startupConfigKey(false), startupConfig);
   queryClient.setQueryData<TFile[]>([QueryKeys.files], []);
   queryClient.setQueryData([QueryKeys.endpoints], { [EModelEndpoint.openAI]: { order: 0 } });
 
   getDefaultStore().set(pendingQuotesByConvoId(conversation.conversationId ?? ''), quotes);
-  return render(
+  const rendered = render(
     <QueryClientProvider client={queryClient}>
       <RecoilRoot
         initializeState={({ set }) => {
@@ -199,6 +236,7 @@ function renderComposer({
       </RecoilRoot>
     </QueryClientProvider>,
   );
+  return { ...rendered, queryClient };
 }
 
 const sendButton = () => screen.getByTestId('send-button');
@@ -228,6 +266,11 @@ describe('ChatForm attachments', () => {
   });
 
   test('keeps the mic disabled until speech settings hydrate', async () => {
+    /** The mic is also disabled in a browser with no recognizer, which jsdom is. */
+    Object.defineProperty(window, 'webkitSpeechRecognition', {
+      configurable: true,
+      value: function Recognition() {},
+    });
     const pending = renderComposer({ speechSettingsInitialized: false });
     const micName = 'Use microphone';
 
@@ -237,6 +280,7 @@ describe('ChatForm attachments', () => {
     renderComposer({ speechSettingsInitialized: true });
 
     expect(await screen.findByRole('button', { name: micName })).toBeEnabled();
+    delete (window as { webkitSpeechRecognition?: unknown }).webkitSpeechRecognition;
   }, 20000);
 
   test('re-enables send once an attachment finishes uploading', async () => {
@@ -431,6 +475,47 @@ describe('ChatForm attachments', () => {
 
     expect(focus).toHaveBeenCalledTimes(1);
     expect(textarea).toHaveFocus();
+  }, 20000);
+
+  test('holds a send while a file switched off in the session rail is still being saved', async () => {
+    const { queryClient } = renderComposer();
+    const textarea = await screen.findByTestId('text-input');
+    await userEvent.type(textarea, 'next question');
+    await waitFor(() => expect(sendButton()).toBeEnabled());
+
+    type Saved = { excludedFiles: string[] };
+    type Change = { conversationId: string; fileIds: string[]; excluded: boolean };
+    const deferred = () => {
+      let resolve!: (value: Saved) => void;
+      const promise = new Promise<Saved>((settle) => {
+        resolve = settle;
+      });
+      return { promise, resolve };
+    };
+    const saves = [deferred(), deferred()];
+    let started = 0;
+    const write = new MutationObserver<Saved, unknown, Change>(queryClient, {
+      mutationKey: [MutationKeys.setFileExclusion],
+      mutationFn: () => saves[started++].promise,
+    });
+    const change = (conversationId: string): Change => ({
+      conversationId,
+      fileIds: ['f'],
+      excluded: true,
+    });
+
+    /** Another conversation's save is not this one's to wait for. */
+    act(() => void write.mutate(change('some-other-conversation')));
+    await waitFor(() => expect(queryClient.isMutating()).toBe(1));
+    expect(sendButton()).toBeEnabled();
+    await act(async () => saves[0].resolve({ excludedFiles: ['f'] }));
+    await waitFor(() => expect(queryClient.isMutating()).toBe(0));
+
+    act(() => void write.mutate(change(conversation.conversationId ?? '')));
+    await waitFor(() => expect(sendButton()).toBeDisabled());
+
+    await act(async () => saves[1].resolve({ excludedFiles: ['f'] }));
+    await waitFor(() => expect(sendButton()).toBeEnabled());
   }, 20000);
 
   test('enables send for an attachment with no composer text', async () => {

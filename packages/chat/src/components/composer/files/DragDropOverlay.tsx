@@ -12,24 +12,21 @@ const DragDropOverlay: NamedExoticComponent<DragDropOverlayProps> = memo(({ isAc
     <>
       {/** Modal backdrop overlay: black at 40% in both modes, so the media role, not the page scrim */}
       <div
-        className={`bg-surface-media-overlay/40 fixed inset-0 z-[9998] transition-opacity duration-200 ease-in-out ${
+        className={`bg-surface-media-overlay/40 duration-theme-fast transition-overlay fixed inset-0 z-[9998] ease-out motion-reduce:transition-none ${
           isActive
             ? 'pointer-events-auto visible opacity-100'
             : 'pointer-events-none invisible opacity-0'
         } `}
-        style={{ willChange: 'opacity' }}
       />
       {/** Main content overlay */}
       <div
-        className={`text-text-primary fixed inset-0 z-[9999] flex flex-col items-center justify-center gap-2 transition-all duration-200 ease-in-out ${
+        className={`text-text-primary duration-theme-fast transition-overlay fixed inset-0 z-[9999] flex flex-col items-center justify-center gap-2 ease-out motion-reduce:transition-none ${
           isActive
             ? 'pointer-events-auto visible opacity-100'
             : 'pointer-events-none invisible opacity-0'
         } `}
         style={{
           transform: isActive ? 'scale(1)' : 'scale(0.95)',
-          /** Use will-change to hint browser about upcoming changes */
-          willChange: 'opacity, transform',
         }}
       >
         {/** Content area with subtle background */}
@@ -40,9 +37,9 @@ const DragDropOverlay: NamedExoticComponent<DragDropOverlayProps> = memo(({ isAc
             fill="none"
             width="132"
             height="108"
+            className="duration-theme-fast transition-transform ease-out motion-reduce:transition-none"
             style={{
               transform: isActive ? 'translateY(0)' : 'translateY(-10px)',
-              transition: 'transform 0.2s ease-in-out',
             }}
           >
             <g clipPath="url(#clip0_3605_64419)">

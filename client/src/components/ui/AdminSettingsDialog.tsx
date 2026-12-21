@@ -1,25 +1,41 @@
-import { useId, useEffect, useState } from 'react';
+import { useId, useRef, useMemo, useEffect, useState } from 'react';
 import * as Ariakit from '@ariakit/react';
-import { useForm, Controller } from 'react-hook-form';
 import { ChevronDown, ShieldEllipsis } from 'lucide-react';
-import { Permissions, SystemRoles } from 'librechat-data-provider';
+import { useForm, useWatch, Controller } from 'react-hook-form';
 import {
+  ShareScope,
+  Permissions,
+  SystemRoles,
+  getShareScopes,
+  isShareScopeType,
+} from 'librechat-data-provider';
+import {
+  Alert,
+  Input,
   Label,
   Button,
   Switch,
   OGDialog,
   DropdownPopup,
+  TooltipAnchor,
   OGDialogTitle,
   OGDialogHeader,
   OGDialogFooter,
   OGDialogContent,
   OGDialogTrigger,
+  AlertDialog,
+  AlertDialogTitle,
+  AlertDialogFooter,
+  AlertDialogHeader,
+  AlertDialogContent,
   OGDialogDescription,
+  AlertDialogDescription,
 } from '@librechat/client';
+import type { Control, UseFormSetValue } from 'react-hook-form';
 import type { PermissionTypes } from 'librechat-data-provider';
-import type { Control } from 'react-hook-form';
 import type { TranslationKeys } from '~/hooks/useLocalize';
 import { useLocalize, useAuthContext, useRoleSelector } from '~/hooks';
+import Collapse from './Collapse';
 
 type FormValues = Record<Permissions, boolean>;
 
@@ -44,24 +60,17 @@ export interface AdminSettingsDialogProps {
     /** When it flips true the dialog closes itself */
     isSuccess?: boolean;
   };
+  /** Adds the sharing section (people, groups and roles, everyone) in place of per-bit switches.
+   *  Only for the resource types that carry share scopes. */
+  sharing?: boolean;
   /** Localization key for the screen-reader description of the dialog */
   descriptionKey?: TranslationKeys;
-  /** Whether to show the admin access warning when ADMIN role and USE permission is displayed (default: true) */
-  showAdminWarning?: boolean;
   /** Custom trigger element. If not provided, uses default button with icon and text */
   trigger?: React.ReactNode;
+  /** Render the trigger as a compact icon button, for a panel header's action row */
+  iconOnly?: boolean;
   /** Additional className for the dialog content */
   dialogContentClassName?: string;
-  /** Custom callback when a permission change requires confirmation */
-  onPermissionConfirm?: (
-    permission: Permissions,
-    newValue: boolean,
-    onChange: (value: boolean) => void,
-  ) => void;
-  /** Permissions that require confirmation before changing (only applies when onPermissionConfirm is provided) */
-  confirmPermissions?: Permissions[];
-  /** Custom content to render after the permissions form (e.g., confirmation dialogs) */
-  extraContent?: React.ReactNode;
 }
 
 type LabelControllerProps = {
@@ -69,23 +78,27 @@ type LabelControllerProps = {
   label: string;
   permission: Permissions;
   control: Control<FormValues, unknown, FormValues>;
-  onConfirm?: (newValue: boolean, onChange: (value: boolean) => void) => void;
 };
 
-const LabelController: React.FC<LabelControllerProps> = ({
+const PermissionRow = ({
   id,
-  control,
-  permission,
   label,
-  onConfirm,
+  children,
+}: {
+  id: string;
+  label: string;
+  children: React.ReactNode;
 }) => (
-  <div className="flex items-center justify-between gap-4 px-4 py-3.5">
-    <Label
-      htmlFor={id}
-      className="w-auto cursor-pointer text-sm font-medium break-normal select-none"
-    >
+  <div className="flex min-h-12 items-center justify-between gap-4 px-2">
+    <Label htmlFor={id} variant="row" className="cursor-pointer break-normal select-none">
       {label}
     </Label>
+    {children}
+  </div>
+);
+
+const LabelController: React.FC<LabelControllerProps> = ({ id, control, permission, label }) => (
+  <PermissionRow id={id} label={label}>
     <Controller
       name={permission}
       control={control}
@@ -94,20 +107,83 @@ const LabelController: React.FC<LabelControllerProps> = ({
           {...field}
           id={id}
           checked={field.value ?? false}
-          onCheckedChange={(val) => {
-            if (val === false && onConfirm) {
-              onConfirm(val, field.onChange);
-            } else {
-              field.onChange(val);
-            }
-          }}
+          onCheckedChange={field.onChange}
           value={(field.value ?? false).toString()}
           aria-label={label}
         />
       )}
     />
-  </div>
+  </PermissionRow>
 );
+
+const scopeRows = [
+  { permission: Permissions.SHARE, labelKey: 'com_ui_share_specific_people' },
+  { permission: Permissions.SHARE_GROUPS, labelKey: 'com_ui_share_groups_and_roles' },
+  { permission: Permissions.SHARE_PUBLIC, labelKey: 'com_ui_share_all_users' },
+] as const;
+
+type SharingSectionProps = {
+  idPrefix: string;
+  control: Control<FormValues, unknown, FormValues>;
+  setValue: UseFormSetValue<FormValues>;
+};
+
+const SharingSection: React.FC<SharingSectionProps> = ({ idPrefix, control, setValue }) => {
+  const localize = useLocalize();
+  const values = useWatch({
+    control,
+    name: [Permissions.SHARE, Permissions.SHARE_GROUPS, Permissions.SHARE_PUBLIC],
+  });
+  const enabled = values.some(Boolean);
+  const label = localize('com_ui_allow_sharing');
+
+  /** Sharing has no bit of its own: it is on when any scope is, so off clears every scope and on
+   *  starts with the people scope. Saving a scope turns on the directory lookup it needs. */
+  const handleMaster = (checked: boolean) => {
+    const options = { shouldDirty: true };
+    setValue(Permissions.SHARE, checked, options);
+    setValue(Permissions.SHARE_GROUPS, false, options);
+    setValue(Permissions.SHARE_PUBLIC, false, options);
+  };
+
+  return (
+    <div>
+      <PermissionRow id={`${idPrefix}-share`} label={label}>
+        <Switch
+          id={`${idPrefix}-share`}
+          checked={enabled}
+          onCheckedChange={handleMaster}
+          aria-label={label}
+        />
+      </PermissionRow>
+      <Collapse open={enabled}>
+        <div role="group" aria-label={label} className="ps-4">
+          {scopeRows.map((row) => {
+            const id = `${idPrefix}-${row.permission}`;
+            const text = localize(row.labelKey);
+            return (
+              <PermissionRow key={row.permission} id={id} label={text}>
+                <Controller
+                  name={row.permission}
+                  control={control}
+                  render={({ field }) => (
+                    <Switch
+                      id={id}
+                      checked={field.value ?? false}
+                      onCheckedChange={field.onChange}
+                      disabled={!enabled}
+                      aria-label={text}
+                    />
+                  )}
+                />
+              </PermissionRow>
+            );
+          })}
+        </div>
+      </Collapse>
+    </div>
+  );
+};
 
 const AdminSettingsDialog: React.FC<AdminSettingsDialogProps> = ({
   permissionType,
@@ -115,13 +191,11 @@ const AdminSettingsDialog: React.FC<AdminSettingsDialogProps> = ({
   permissions,
   menuId,
   mutation,
+  sharing,
   descriptionKey,
-  showAdminWarning = true,
   trigger,
+  iconOnly = false,
   dialogContentClassName,
-  onPermissionConfirm,
-  confirmPermissions = [],
-  extraContent,
 }) => {
   const localize = useLocalize();
   const { user } = useAuthContext();
@@ -130,27 +204,59 @@ const AdminSettingsDialog: React.FC<AdminSettingsDialogProps> = ({
   const idPrefix = useId();
   const roleLabelId = useId();
   const roleValueId = useId();
+  const lockoutInputId = useId();
+  const lockoutInputRef = useRef<HTMLInputElement>(null);
   const [isDialogOpen, setIsDialogOpen] = useState(false);
   const [isRoleMenuOpen, setIsRoleMenuOpen] = useState(false);
   const [wasSuccessful, setWasSuccessful] = useState(isSuccess);
+  /** Holds a submit that would revoke the ADMIN role's own access until it is confirmed */
+  const [pendingLockout, setPendingLockout] = useState<FormValues | null>(null);
+  const [lockoutConfirmText, setLockoutConfirmText] = useState('');
   const {
     selectedRole,
     isSelectedCustomRole,
     isCustomRoleLoading,
     isCustomRoleError,
-    defaultValues,
+    defaultValues: roleValues,
     roleDropdownItems,
   } = useRoleSelector(permissionType);
+
+  const hasSharing = sharing === true && isShareScopeType(permissionType);
+  /** A role stored before SHARE_GROUPS existed inherits it from SHARE, so read scopes through
+   *  the shared helper rather than the raw flags. */
+  const defaultValues = useMemo(() => {
+    if (!hasSharing) {
+      return roleValues;
+    }
+    const scopes = getShareScopes(roleValues);
+    return {
+      ...roleValues,
+      [Permissions.SHARE]: scopes[ShareScope.PEOPLE],
+      [Permissions.SHARE_GROUPS]: scopes[ShareScope.GROUPS],
+      [Permissions.SHARE_PUBLIC]: scopes[ShareScope.EVERYONE],
+    };
+  }, [hasSharing, roleValues]);
 
   const {
     reset,
     control,
+    setValue,
     handleSubmit,
     formState: { isSubmitting },
   } = useForm<FormValues>({
     mode: 'onChange',
     defaultValues,
   });
+
+  const hasUsePermission = permissions.some(({ permission }) => permission === Permissions.USE);
+  const useValue = useWatch({ control, name: Permissions.USE });
+  /** Turning USE off for ADMIN hides the feature, and this dialog with it, for every admin;
+   *  only the interface section of librechat.yaml can turn it back on. */
+  const isRevokingAdminUse =
+    hasUsePermission &&
+    selectedRole === SystemRoles.ADMIN &&
+    defaultValues?.[Permissions.USE] === true &&
+    useValue === false;
 
   useEffect(() => {
     if (isSelectedCustomRole && (isCustomRoleLoading || isCustomRoleError)) {
@@ -178,11 +284,49 @@ const AdminSettingsDialog: React.FC<AdminSettingsDialogProps> = ({
     setIsDialogOpen(open);
   };
 
+  const sectionName = localize(sectionKey);
+
   const onSubmit = (data: FormValues) => {
+    if (isRevokingAdminUse) {
+      setLockoutConfirmText('');
+      setPendingLockout(data);
+      return;
+    }
     mutate({ roleName: selectedRole, updates: data });
   };
 
-  const defaultTrigger = (
+  const handleLockoutOpenChange = (open: boolean) => {
+    if (!open) {
+      setPendingLockout(null);
+      setLockoutConfirmText('');
+    }
+  };
+
+  const confirmLockout = () => {
+    if (!pendingLockout || lockoutConfirmText !== SystemRoles.ADMIN) {
+      return;
+    }
+    mutate({ roleName: selectedRole, updates: pendingLockout });
+    setPendingLockout(null);
+    setLockoutConfirmText('');
+  };
+
+  const defaultTrigger = iconOnly ? (
+    <TooltipAnchor
+      description={localize('com_ui_admin_settings')}
+      side="bottom"
+      render={
+        <Button
+          variant="ghost"
+          size="icon-button-sm"
+          className="shrink-0"
+          aria-label={localize('com_ui_admin_settings')}
+        >
+          <ShieldEllipsis className="size-4" aria-hidden="true" />
+        </Button>
+      }
+    />
+  ) : (
     <Button
       size="sm"
       variant="outline"
@@ -199,30 +343,26 @@ const AdminSettingsDialog: React.FC<AdminSettingsDialogProps> = ({
       <OGDialog open={isDialogOpen} onOpenChange={handleDialogOpenChange}>
         <OGDialogTrigger asChild>{trigger ?? defaultTrigger}</OGDialogTrigger>
         <OGDialogContent
-          className={dialogContentClassName ?? 'w-11/12 max-w-2xl gap-0 overflow-hidden p-0'}
+          className={
+            dialogContentClassName ??
+            'flex max-h-[90dvh] w-11/12 max-w-[30rem] flex-col gap-0 overflow-hidden p-0'
+          }
         >
-          <OGDialogHeader className="px-5 py-5 pe-14 text-start sm:px-6">
-            <div className="flex items-center gap-3">
-              <div className="border-border-light bg-surface-secondary text-text-secondary flex size-10 shrink-0 items-center justify-center rounded-xl border">
-                <ShieldEllipsis className="size-5" aria-hidden="true" />
-              </div>
-              <div className="min-w-0 space-y-1">
-                <OGDialogTitle className="text-xl leading-7">
-                  {localize('com_ui_admin_settings_section', { section: localize(sectionKey) })}
-                </OGDialogTitle>
-                {descriptionKey && (
-                  <OGDialogDescription className="sr-only">
-                    {localize(descriptionKey)}
-                  </OGDialogDescription>
-                )}
-              </div>
-            </div>
+          <OGDialogHeader className="shrink-0 px-6 pe-14 pt-6 pb-2 text-start">
+            <OGDialogTitle className="text-lg leading-7">
+              {localize('com_ui_admin_settings_section', { section: sectionName })}
+            </OGDialogTitle>
+            {descriptionKey && (
+              <OGDialogDescription className="sr-only">
+                {localize(descriptionKey)}
+              </OGDialogDescription>
+            )}
           </OGDialogHeader>
 
-          <form onSubmit={handleSubmit(onSubmit)}>
-            <div className="space-y-4 p-4 sm:p-6">
-              <div className="border-border-light bg-surface-secondary grid gap-3 rounded-xl border p-4 sm:grid-cols-[minmax(0,1fr)_9rem] sm:items-center">
-                <span id={roleLabelId} className="text-text-primary text-sm font-semibold">
+          <form onSubmit={handleSubmit(onSubmit)} className="flex min-h-0 flex-1 flex-col">
+            <div className="min-h-0 flex-1 overflow-y-auto px-4 py-2">
+              <div className="flex min-h-14 items-center justify-between gap-4 px-2">
+                <span id={roleLabelId} className="text-text-primary text-sm">
                   {localize('com_ui_role_select')}
                 </span>
                 <DropdownPopup
@@ -233,9 +373,9 @@ const AdminSettingsDialog: React.FC<AdminSettingsDialogProps> = ({
                   trigger={
                     <Ariakit.MenuButton
                       aria-labelledby={`${roleLabelId} ${roleValueId}`}
-                      className="border-border-medium text-text-primary hover:bg-surface-hover focus-visible:ring-text-primary inline-flex h-10 w-full items-center justify-between gap-2 rounded-lg border bg-transparent px-3 text-sm transition-colors focus-visible:ring-2 focus-visible:outline-hidden"
+                      className="border-border-control text-text-primary hover:bg-surface-hover focus-visible:ring-text-primary inline-flex h-10 w-36 items-center justify-between gap-2 rounded-lg border bg-transparent px-3 text-sm transition-colors focus-visible:ring-2 focus-visible:outline-hidden"
                     >
-                      <span id={roleValueId} className="truncate font-medium">
+                      <span id={roleValueId} className="truncate">
                         {selectedRole}
                       </span>
                       <ChevronDown
@@ -250,50 +390,33 @@ const AdminSettingsDialog: React.FC<AdminSettingsDialogProps> = ({
                 />
               </div>
 
-              <div className="divide-border-light border-border-light bg-surface-secondary divide-y overflow-hidden rounded-xl border">
-                {permissions.map(({ permission, labelKey }) => {
-                  const label = localize(labelKey);
-                  const needsConfirm =
-                    selectedRole === SystemRoles.ADMIN &&
-                    confirmPermissions.includes(permission) &&
-                    onPermissionConfirm;
-
-                  return (
-                    <div key={permission}>
-                      <LabelController
-                        id={`${idPrefix}-${permission}`}
-                        control={control}
-                        permission={permission}
-                        label={label}
-                        onConfirm={
-                          needsConfirm
-                            ? (newValue, onChange) =>
-                                onPermissionConfirm(permission, newValue, onChange)
-                            : undefined
-                        }
-                      />
-                      {showAdminWarning &&
-                        selectedRole === SystemRoles.ADMIN &&
-                        permission === Permissions.USE && (
-                          <div className="border-border-light text-text-destructive border-t px-4 py-3 text-sm break-words whitespace-normal">
-                            <span>{localize('com_ui_admin_access_warning')}</span>{' '}
-                            <a
-                              href="https://www.librechat.ai/docs/configuration/librechat_yaml/object_structure/interface"
-                              target="_blank"
-                              rel="noreferrer"
-                              className="text-link underline"
-                            >
-                              {localize('com_ui_more_info')}
-                            </a>
-                          </div>
-                        )}
-                    </div>
-                  );
-                })}
+              <div>
+                {permissions.map(({ permission, labelKey }) => (
+                  <div key={permission}>
+                    <LabelController
+                      id={`${idPrefix}-${permission}`}
+                      control={control}
+                      permission={permission}
+                      label={localize(labelKey)}
+                    />
+                    {permission === Permissions.USE && isRevokingAdminUse && (
+                      <div className="px-2 pb-3">
+                        <Alert variant="error">
+                          <p>
+                            {localize('com_ui_admin_lockout_warning', { section: sectionName })}
+                          </p>
+                        </Alert>
+                      </div>
+                    )}
+                  </div>
+                ))}
               </div>
+              {hasSharing && (
+                <SharingSection idPrefix={idPrefix} control={control} setValue={setValue} />
+              )}
             </div>
 
-            <OGDialogFooter className="bg-transparent px-4 py-4 sm:px-6">
+            <OGDialogFooter className="shrink-0 flex-row items-center justify-end bg-transparent px-6 pt-2 pb-6">
               <Button
                 type="submit"
                 variant="submit"
@@ -302,16 +425,70 @@ const AdminSettingsDialog: React.FC<AdminSettingsDialogProps> = ({
                   isLoading ||
                   (isSelectedCustomRole && (isCustomRoleLoading || isCustomRoleError))
                 }
-                className="font-bold"
                 aria-label={localize('com_ui_save')}
               >
                 {localize('com_ui_save')}
               </Button>
             </OGDialogFooter>
           </form>
+          <AlertDialog open={pendingLockout !== null} onOpenChange={handleLockoutOpenChange}>
+            <AlertDialogContent
+              className="w-11/12 max-w-md"
+              onOpenAutoFocus={(event) => {
+                /** Radix focuses an AlertDialogCancel by default; start in the field instead */
+                event.preventDefault();
+                lockoutInputRef.current?.focus();
+              }}
+            >
+              <form
+                className="grid gap-4"
+                onSubmit={(event) => {
+                  event.preventDefault();
+                  confirmLockout();
+                }}
+              >
+                <AlertDialogHeader>
+                  <AlertDialogTitle>
+                    {localize('com_ui_admin_lockout_title', { section: sectionName })}
+                  </AlertDialogTitle>
+                  <AlertDialogDescription>
+                    {localize('com_ui_admin_lockout_warning', { section: sectionName })}
+                  </AlertDialogDescription>
+                </AlertDialogHeader>
+                <div className="grid gap-2">
+                  <Label htmlFor={lockoutInputId}>
+                    {localize('com_ui_admin_lockout_confirm_label', { role: SystemRoles.ADMIN })}
+                  </Label>
+                  <Input
+                    ref={lockoutInputRef}
+                    id={lockoutInputId}
+                    value={lockoutConfirmText}
+                    onChange={(event) => setLockoutConfirmText(event.target.value)}
+                    autoComplete="off"
+                    spellCheck={false}
+                  />
+                </div>
+                <AlertDialogFooter>
+                  <Button
+                    type="button"
+                    variant="outline"
+                    onClick={() => handleLockoutOpenChange(false)}
+                  >
+                    {localize('com_ui_cancel')}
+                  </Button>
+                  <Button
+                    type="submit"
+                    variant="destructive"
+                    disabled={lockoutConfirmText !== SystemRoles.ADMIN || isLoading}
+                  >
+                    {localize('com_ui_admin_lockout_confirm')}
+                  </Button>
+                </AlertDialogFooter>
+              </form>
+            </AlertDialogContent>
+          </AlertDialog>
         </OGDialogContent>
       </OGDialog>
-      {extraContent}
     </>
   );
 };

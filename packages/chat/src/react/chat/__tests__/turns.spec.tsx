@@ -4,8 +4,16 @@
 import React from 'react';
 import { createStore, Provider } from 'jotai';
 import { renderHook } from '@testing-library/react';
-import { Constants, EModelEndpoint } from 'librechat-data-provider';
-import type { TMessage, TSubmission, TConversation } from 'librechat-data-provider';
+import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
+import {
+  QueryKeys,
+  Constants,
+  createPayload,
+  Providers,
+  EModelEndpoint,
+  CODE_ENVIRONMENT_DECISION_VERSION,
+} from 'librechat-data-provider';
+import type { Agent, TMessage, TSubmission, TConversation } from 'librechat-data-provider';
 import type { ChatTurnsParams, TurnServices } from '../host';
 import type { ExtendedFile } from '../../../core';
 import {
@@ -14,7 +22,16 @@ import {
   pendingManualSkillsByConvoId,
   pendingReasoningOverrideFamily,
 } from '../../composer';
-import { createTurnServices } from '../__fixtures__/services';
+import {
+  submissionStartFamily,
+  showStopButtonByIndex,
+  launchedConversationFamily,
+} from '../../generation';
+import { createTurnServices, createTurnCodeInputs } from '../__fixtures__/services';
+import { submitFromComposer } from '../../../components/composer/submit';
+import { siblingIdxFamily, siblingKey } from '../../thread';
+import { activeUsageResponseIdFamily } from '../../usage';
+import { formatPastedText } from '../../../core/files';
 import { isSubmittingFamily } from '../../submission';
 import { useTurns } from '../turns';
 
@@ -60,7 +77,9 @@ function setup({
   latestMessage = response,
   files = new Map<string, ExtendedFile>(),
   services = createTurnServices(),
+  agent,
   isSubmitting = false,
+  revalidating = false,
 }: {
   conversation?: TConversation | null;
   /** `null` stands for history that has not loaded. */
@@ -68,9 +87,24 @@ function setup({
   latestMessage?: TMessage | null;
   files?: Map<string, ExtendedFile>;
   services?: TurnServices;
+  /** The saved agent cached for the conversation's `agent_id`. */
+  agent?: Partial<Agent>;
   isSubmitting?: boolean;
+  /** The cached history is mid-refetch and older than a locally written tail. */
+  revalidating?: boolean;
 } = {}) {
   const store = createStore();
+  const queryClient = new QueryClient();
+  if (agent != null) {
+    queryClient.setQueryData([QueryKeys.agent, conversation?.agent_id], agent);
+  }
+  if (revalidating) {
+    const key = [QueryKeys.messages, conversationId];
+    queryClient.setQueryData(key, messages ?? [], { updatedAt: Date.now() - 60_000 });
+    void queryClient.invalidateQueries({ queryKey: key, refetchType: 'none' });
+    const query = queryClient.getQueryCache().find(key);
+    query?.setState({ fetchStatus: 'fetching' });
+  }
   let submission: TSubmission | null = null;
   let current = conversation;
   const written: TMessage[][] = [];
@@ -82,7 +116,7 @@ function setup({
     setMessages: (next) => written.push(next),
     isSubmitting,
     conversation,
-    latestMessage,
+    getLatestMessage: () => latestMessage,
     setSubmission: (next) => {
       submission = typeof next === 'function' ? next(submission) : next;
     },
@@ -91,7 +125,11 @@ function setup({
     },
   };
   const { result } = renderHook(() => useTurns(params, services), {
-    wrapper: ({ children }) => <Provider store={store}>{children}</Provider>,
+    wrapper: ({ children }) => (
+      <QueryClientProvider client={queryClient}>
+        <Provider store={store}>{children}</Provider>
+      </QueryClientProvider>
+    ),
   });
   return {
     store,
@@ -120,11 +158,70 @@ describe('useTurns', () => {
       submission?.initialResponse?.messageId,
     ]);
     expect(chat.store.get(isSubmittingFamily(0))).toBe(true);
-    expect(chat.services.bindResponse).toHaveBeenCalledWith(
-      conversationId,
+    expect(chat.store.get(activeUsageResponseIdFamily(conversationId))).toBe(
       submission?.initialResponse?.messageId,
     );
-    expect(chat.services.bindLaunch).toHaveBeenCalledWith(submission?.conversation, 0);
+    expect(chat.store.get(launchedConversationFamily(0))).toBe(submission?.conversation);
+  });
+
+  it('leaves all turn state untouched until the host permits the send', () => {
+    const canSubmit = jest.fn(() => false);
+    const readCodeInputs = jest.fn(() => createTurnCodeInputs());
+    const getRouteProjectId = jest.fn(() => null);
+    const files = new Map<string, ExtendedFile>([
+      ['temp-1', { file_id: 'file-1', temp_file_id: 'temp-1', progress: 1, size: 1 }],
+    ]);
+    const chat = setup({
+      files,
+      services: createTurnServices({ canSubmit, readCodeInputs, getRouteProjectId }),
+      agent: { provider: EModelEndpoint.openAI, model: 'gpt-5' },
+    });
+    const reasoningKey = getReasoningStateKey(conversationId, 0);
+    chat.store.set(pendingManualSkillsByConvoId(conversationId), ['queued-skill']);
+    chat.store.set(pendingQuotesByConvoId(conversationId), ['queued-quote']);
+    chat.store.set(pendingReasoningOverrideFamily(reasoningKey), reasoning);
+    chat.store.set(showStopButtonByIndex(0), true);
+    const start = chat.store.get(submissionStartFamily(0));
+    const launched = chat.store.get(launchedConversationFamily(0));
+    const activeUsage = chat.store.get(activeUsageResponseIdFamily(conversationId));
+    const cacheWrites = jest.fn();
+    const stopObserving = chat.store.sub(launchedConversationFamily(0), cacheWrites);
+
+    expect(chat.turns.ask({ text: 'Next' })).toBe(false);
+    expect(canSubmit).toHaveBeenCalledWith(agentsConversation);
+    expect(readCodeInputs).not.toHaveBeenCalled();
+    expect(getRouteProjectId).not.toHaveBeenCalled();
+    expect(chat.submission()).toBeNull();
+    expect(chat.conversation()).toBe(agentsConversation);
+    expect(chat.written).toEqual([]);
+    expect(cacheWrites).not.toHaveBeenCalled();
+    expect(chat.services.openNewChat).not.toHaveBeenCalled();
+    expect(chat.services.releaseFiles).not.toHaveBeenCalled();
+    expect(chat.services.clearFilesToDelete).not.toHaveBeenCalled();
+    expect(chat.params.setFiles).not.toHaveBeenCalled();
+    expect(chat.store.get(isSubmittingFamily(0))).toBe(false);
+    expect(chat.store.get(showStopButtonByIndex(0))).toBe(true);
+    expect(chat.store.get(submissionStartFamily(0))).toBe(start);
+    expect(chat.store.get(launchedConversationFamily(0))).toBe(launched);
+    expect(chat.store.get(activeUsageResponseIdFamily(conversationId))).toBe(activeUsage);
+    expect(chat.store.get(pendingManualSkillsByConvoId(conversationId))).toEqual(['queued-skill']);
+    expect(chat.store.get(pendingQuotesByConvoId(conversationId))).toEqual(['queued-quote']);
+    expect(chat.store.get(pendingReasoningOverrideFamily(reasoningKey))).toEqual(reasoning);
+
+    canSubmit.mockReturnValue(true);
+    expect(chat.turns.ask({ text: 'Next' })).toBeUndefined();
+    expect(readCodeInputs).toHaveBeenCalledTimes(1);
+    expect(chat.written).toHaveLength(1);
+    expect(chat.submission()?.userMessage).toMatchObject({
+      text: 'Next',
+      manualSkills: ['queued-skill'],
+      quotes: ['queued-quote'],
+      reasoningOverride: reasoning,
+    });
+    expect(chat.store.get(isSubmittingFamily(0))).toBe(true);
+    expect(chat.services.releaseFiles).toHaveBeenCalled();
+    expect(chat.services.clearFilesToDelete).toHaveBeenCalled();
+    stopObserving();
   });
 
   it('refuses a second send inside the same task', () => {
@@ -139,11 +236,15 @@ describe('useTurns', () => {
   it.each<[string, Parameters<typeof setup>[0]]>([
     ['while submitting', { isSubmitting: true }],
     ['before the history loads', { messages: null }],
+    ['while the history revalidates', { revalidating: true }],
     [
-      'while the history revalidates',
-      { services: createTurnServices({ isHistoryRevalidating: () => true }) },
+      'while a code workspace recovery is pending',
+      {
+        services: createTurnServices({
+          readCodeInputs: () => createTurnCodeInputs({ recoveryPending: true }),
+        }),
+      },
     ],
-    ['without a code workspace', { services: createTurnServices({ resolveCode: () => null }) }],
     [
       'onto a preliminary response',
       { latestMessage: { ...response, messageId: 'pending_', createdAt: undefined } },
@@ -173,8 +274,118 @@ describe('useTurns', () => {
     expect(chat.services.clearFilesToDelete).toHaveBeenCalled();
   });
 
+  it.each<[string, () => string, string]>([
+    ['UTF-8', () => '🍊'.repeat(800_000), ''],
+    ['JSON escaping', () => '\u0000"\\'.repeat(320_000), ''],
+    ['Markdown fences', () => '`'.repeat(1_050_000), ''],
+    ['other request fields', () => 'a'.repeat(3_000_000), 'é'.repeat(80_000)],
+  ])(
+    'preserves an oversized paste and sends it as an attachment after upload (%s)',
+    (_label, makePaste, quote) => {
+      const paste = makePaste();
+      const file: ExtendedFile = {
+        file_id: 'pending-paste',
+        type: 'text/plain',
+        pastedText: paste,
+        progress: 0.5,
+        size: new TextEncoder().encode(paste).length,
+      };
+      const files = new Map([[file.file_id, file]]);
+      const cancelUploads = jest.fn();
+      const discardFiles = jest.fn();
+      const notifyPasteTooLarge = jest.fn();
+      const chat = setup({
+        files,
+        agent: { provider: EModelEndpoint.openAI, model: 'gpt-5' },
+        services: createTurnServices({ cancelUploads, discardFiles, notifyPasteTooLarge }),
+      });
+      const skillsAtom = pendingManualSkillsByConvoId(conversationId);
+      const quotesAtom = pendingQuotesByConvoId(conversationId);
+      const reasoningAtom = pendingReasoningOverrideFamily(getReasoningStateKey(conversationId, 0));
+      chat.store.set(skillsAtom, ['draft-skill']);
+      chat.store.set(quotesAtom, [quote || 'draft-quote']);
+      chat.store.set(reasoningAtom, reasoning);
+      const draft = { text: 'Review this' };
+      const reset = jest.fn();
+      const submitMessage = (message: typeof draft) => {
+        const sent = chat.turns.ask(message);
+        if (sent !== false) reset();
+        return sent;
+      };
+      const route = {
+        answerMode: { active: false, submitText: jest.fn() },
+        steering: { duringRunActive: false, submitDuringRun: jest.fn() },
+        submitMessage,
+        reset,
+      };
+
+      expect(submitFromComposer(route, draft)).toBe(false);
+      expect(notifyPasteTooLarge).toHaveBeenCalledTimes(1);
+      expect(reset).not.toHaveBeenCalled();
+      expect(chat.submission()).toBeNull();
+      expect(chat.written).toEqual([]);
+      expect(chat.store.get(isSubmittingFamily(0))).toBe(false);
+      expect(chat.store.get(skillsAtom)).toEqual(['draft-skill']);
+      expect(chat.store.get(quotesAtom)).toEqual([quote || 'draft-quote']);
+      expect(chat.store.get(reasoningAtom)).toEqual(reasoning);
+      for (const effect of [
+        cancelUploads,
+        discardFiles,
+        chat.services.releaseFiles,
+        chat.services.clearFilesToDelete,
+        chat.params.setFiles,
+        chat.services.openNewChat,
+      ]) {
+        expect(effect).not.toHaveBeenCalled();
+      }
+      expect(files.get('pending-paste')).toBe(file);
+
+      files.set('pending-paste', {
+        ...file,
+        file_id: 'uploaded-paste',
+        progress: 1,
+        filepath: '/paste.txt',
+      });
+      expect(submitFromComposer(route, draft)).toBeUndefined();
+      expect(reset).toHaveBeenCalledTimes(1);
+      expect(cancelUploads).not.toHaveBeenCalled();
+      expect(chat.params.setFiles).toHaveBeenCalledWith(new Map());
+      expect(chat.services.releaseFiles).toHaveBeenCalledWith([
+        'pending-paste',
+        'uploaded-paste',
+        undefined,
+      ]);
+      expect(createPayload(chat.submission()!).payload).toMatchObject({
+        text: draft.text,
+        files: [expect.objectContaining({ file_id: 'uploaded-paste', filepath: '/paste.txt' })],
+        quotes: [quote || 'draft-quote'],
+        manualSkills: ['draft-skill'],
+        reasoningOverride: reasoning,
+      });
+    },
+  );
+
+  it('sends a fitting pending paste inline without truncating it', () => {
+    const paste = '🍊 "quoted"\\path\n```';
+    const cancelUploads = jest.fn();
+    const notifyPasteTooLarge = jest.fn();
+    const chat = setup({
+      files: new Map([['paste', { file_id: 'paste', progress: 0, size: 25, pastedText: paste }]]),
+      services: createTurnServices({ cancelUploads, notifyPasteTooLarge }),
+    });
+
+    expect(chat.turns.ask({ text: '' })).toBeUndefined();
+    expect(chat.submission()?.userMessage).toMatchObject({
+      text: formatPastedText(paste),
+      files: [],
+    });
+    expect(cancelUploads).toHaveBeenCalledWith(['paste']);
+    expect(notifyPasteTooLarge).not.toHaveBeenCalled();
+  });
+
   it('drains queued skills, quotes and reasoning into a fresh send', () => {
-    const chat = setup();
+    // A saved OpenAI agent on a reasoning model, whose effort control accepts "high".
+    const chat = setup({ agent: { provider: EModelEndpoint.openAI, model: 'gpt-5' } });
     const reasoningKey = getReasoningStateKey(conversationId, 0);
     chat.store.set(pendingManualSkillsByConvoId(conversationId), ['skill-b']);
     chat.store.set(pendingQuotesByConvoId(conversationId), ['quote-b']);
@@ -193,9 +404,22 @@ describe('useTurns', () => {
   });
 
   it('puts a drained reasoning choice back when the capabilities are not known yet', () => {
+    // An OpenRouter-style custom endpoint whose per-model efforts were never fetched.
     const chat = setup({
+      conversation: {
+        ...agentsConversation,
+        endpoint: EModelEndpoint.custom,
+        model: 'openai/gpt-5',
+      },
       services: createTurnServices({
-        resolveReasoning: () => ({ reasoningOverride: undefined, retryable: true }),
+        getEndpointsConfig: () => ({
+          [EModelEndpoint.custom]: {
+            type: EModelEndpoint.custom,
+            userProvide: false,
+            order: 0,
+            customParams: { defaultParamsEndpoint: Providers.OPENROUTER },
+          },
+        }),
       }),
     });
     const reasoningKey = getReasoningStateKey(conversationId, 0);
@@ -205,23 +429,6 @@ describe('useTurns', () => {
 
     expect(chat.submission()?.userMessage.reasoningOverride).toBeUndefined();
     expect(chat.store.get(pendingReasoningOverrideFamily(reasoningKey))).toEqual(reasoning);
-  });
-
-  it('keeps queued quotes out of an Assistants send', () => {
-    const chat = setup({
-      conversation: {
-        ...agentsConversation,
-        endpoint: EModelEndpoint.assistants,
-        assistant_id: 'a',
-      },
-    });
-    chat.store.set(pendingQuotesByConvoId(conversationId), ['quote-b']);
-
-    chat.turns.ask({ text: 'Next' });
-
-    expect(chat.submission()?.userMessage.quotes).toBeUndefined();
-    expect(chat.store.get(pendingQuotesByConvoId(conversationId))).toEqual(['quote-b']);
-    expect(chat.store.get(isSubmittingFamily(0))).toBe(false);
   });
 
   it('opens the new-chat route for a send that starts a chat', () => {
@@ -242,21 +449,30 @@ describe('useTurns', () => {
   it('records the submitted code decision on the pane conversation', () => {
     const chat = setup({
       services: createTurnServices({
-        resolveCode: () => ({
-          code: { approvalMode: undefined, environmentMode: undefined, workspaces: undefined },
-          apply: (conversation) => ({ ...conversation, title: 'decided' }),
-        }),
+        // The agent's metadata is unknown, so a workspace is required; the chat runs without one.
+        readCodeInputs: () =>
+          createTurnCodeInputs(
+            {
+              conversation: { ...agentsConversation, agent_id: 'agent_saved' },
+              canRunCode: true,
+              capabilities: ['execute_code', 'stateful_code_sessions'],
+              startupConfig: { codeEnvironmentDecisionVersion: CODE_ENVIRONMENT_DECISION_VERSION },
+            },
+            { ...agentsConversation, codeEnvironmentMode: 'without_attached' },
+          ),
       }),
     });
 
     chat.turns.ask({ text: 'Next' });
 
-    expect(chat.conversation()?.title).toBe('decided');
+    expect(chat.conversation()?.codeEnvironmentMode).toBe('without_attached');
   });
 
   it('regenerates a response with the replayed user message and focuses it', () => {
     const chat = setup();
     chat.store.set(pendingManualSkillsByConvoId(conversationId), ['queued']);
+    /** An older sibling is on screen: the regeneration must bring the new one into view. */
+    chat.store.set(siblingIdxFamily(siblingKey('user-1')), 1);
 
     chat.turns.regenerate(response);
 
@@ -270,7 +486,7 @@ describe('useTurns', () => {
       },
     });
     expect(chat.written[0].map((message) => message.messageId)).toEqual(['user-1', 'response-1_']);
-    expect(chat.services.focusResponse).toHaveBeenCalledWith('user-1');
+    expect(chat.store.get(siblingIdxFamily(siblingKey('user-1')))).toBe(0);
     expect(chat.store.get(pendingManualSkillsByConvoId(conversationId))).toEqual(['queued']);
   });
 });

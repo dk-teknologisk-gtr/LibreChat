@@ -1,7 +1,16 @@
 import { Keyv } from 'keyv';
 import { inspect } from 'util';
-import { logger } from '@librechat/data-schemas';
-import type { TokenMethods, IUser } from '@librechat/data-schemas';
+import mongoose from 'mongoose';
+import { MongoMemoryServer } from 'mongodb-memory-server';
+import { createMethods, createModels, logger, tenantStorage } from '@librechat/data-schemas';
+import {
+  AgentCapabilities,
+  Constants,
+  FileSources,
+  Permissions,
+  PermissionTypes,
+} from 'librechat-data-provider';
+import type { TokenMethods, IUser, IRole } from '@librechat/data-schemas';
 import type {
   OAuthClientInformation,
   OAuthStoredClientMetadata,
@@ -14,26 +23,36 @@ import {
   InMemoryTokenStore,
   createOAuthMCPServer,
   type OAuthTestServer,
+  type OAuthTestServerOptions,
 } from './helpers/oauthTestServer';
+import {
+  mcpFailure,
+  endMCPLoad,
+  getMCPLoad,
+  noteMCPLoadFailure,
+} from '~/agents/authority/readiness';
+import { createOAuthCallback, getMCPOAuthLeaseId, shouldAwaitOAuthSignIn } from '~/mcp/oauth';
+import { resetHardenedOAuthFetchDispatchers } from '~/mcp/oauth/hardenedFetch';
+import { createTriggerExecutionContext } from '~/agents/authority/context';
+import { checkMCPLoad, resolveEventMCPStrict } from '~/agents/remote/mcp';
 import { persistMCPAuthorizationTransaction } from '~/mcp/authorization';
 import { MCPServersRegistry } from '~/mcp/registry/MCPServersRegistry';
 import { MCPConnectionFactory } from '~/mcp/MCPConnectionFactory';
 import { MCPTokenStorage, MCPOAuthHandler } from '~/mcp/oauth';
+import { createScheduleMCPPreflight } from '~/schedules/mcp';
+import { getMCPRequestContext } from '~/mcp/request';
+import { asTurn } from '~/agents/chat/turn.helper';
 import { FlowStateManager } from '~/flow/manager';
 import { MCPConnection } from '~/mcp/connection';
 import { MCPManager } from '~/mcp/MCPManager';
 
 jest.mock('@librechat/data-schemas', () => ({
+  ...jest.requireActual('@librechat/data-schemas'),
   logger: {
     info: jest.fn(),
     warn: jest.fn(),
     error: jest.fn(),
     debug: jest.fn(),
-  },
-  getTenantId: jest.fn(),
-  tenantStorage: {
-    getStore: jest.fn(),
-    run: jest.fn((_context, fn: () => Promise<unknown>) => fn()),
   },
   encryptV2: jest.fn(async (val: string) => `enc:${val}`),
   decryptV2: jest.fn(async (val: string) => val.replace(/^enc:/, '')),
@@ -145,10 +164,11 @@ async function issueTokens(server: OAuthTestServer, scope = 'read'): Promise<MCP
 }
 
 async function storeTokens(
-  tokenStore: InMemoryTokenStore,
+  tokenStore: Pick<TokenMethods, 'createToken' | 'updateToken' | 'findToken'>,
   server: OAuthTestServer,
   tokens: MCPOAuthTokens,
   scope = 'read',
+  userId = USER_ID,
 ): Promise<MCPOAuthTokens> {
   const clientInfo: OAuthClientInformation = {
     client_id: CLIENT_ID,
@@ -172,7 +192,7 @@ async function storeTokens(
   };
 
   return MCPTokenStorage.storeTokens({
-    userId: USER_ID,
+    userId,
     serverName: SERVER_NAME,
     tokens,
     createToken: tokenStore.createToken,
@@ -196,6 +216,7 @@ describe('MCPConnectionFactory OAuth against real SDK Streamable HTTP server', (
 
   afterEach(async () => {
     await safeDisconnect(connection);
+    resetHardenedOAuthFetchDispatchers();
     if (server) {
       await server.close();
     }
@@ -344,10 +365,10 @@ describe('MCPConnectionFactory OAuth against real SDK Streamable HTTP server', (
       rotateRefreshTokens: true,
       requireResourceParameter: true,
     });
-    const flowManager = new FlowStateManager<MCPOAuthTokens>(
-      new MockKeyv<MCPOAuthTokens>() as unknown as Keyv,
-      { ttl: 30000, ci: true },
-    );
+    const flowManager = new FlowStateManager<MCPOAuthTokens>(new Keyv(), {
+      ttl: 30000,
+      ci: true,
+    });
     const tokenMethods = {
       findToken: tokenStore.findToken,
       createToken: tokenStore.createToken,
@@ -379,70 +400,119 @@ describe('MCPConnectionFactory OAuth against real SDK Streamable HTTP server', (
       if (published) waiterReachedFence = true;
       return acquireLease(...args);
     });
-    const oauthStart = jest.fn(async (authorizationUrl: string) => {
-      // Follow the actual authorization URL (including PKCE), then use the same exchange and
-      // persistence transaction as the callback route. Only the elapsed lifetime is injected.
-      const response = await fetch(authorizationUrl, { redirect: 'manual' });
-      const code = new URL(response.headers.get('location')!).searchParams.get('code')!;
-      const flowId = MCPOAuthHandler.generateFlowId(USER_ID, SERVER_NAME);
-      const state = await flowManager.getFlowState(flowId, 'mcp_oauth');
-      const metadata = state!.metadata as MCPOAuthFlowMetadata;
-      const tokenFlowId = MCPOAuthHandler.generateTokenFlowId(USER_ID, SERVER_NAME);
-      await flowManager.initFlow(tokenFlowId, 'mcp_get_tokens');
-      waitingTokens = new TokenLoadingFactory(basic, options).loadTokens();
-      void waitingTokens.catch(() => undefined);
-
-      await MCPOAuthHandler.completeOAuthFlow(
-        flowId,
-        code,
-        flowManager,
-        {},
-        async (exchanged, completeAuthorization) => {
-          server.issuedTokens.delete(exchanged.access_token);
-          return persistMCPAuthorizationTransaction<MCPOAuthTokens>(
-            {
-              scope: { userId: USER_ID, serverName: SERVER_NAME },
-              flowIds: [flowId, MCPOAuthHandler.generateTokenFlowId(USER_ID, SERVER_NAME)],
-              tokens: { ...exchanged, expires_at: Date.now() - 1000 },
-              completeAuthorization: completeAuthorization!,
-              persistTokens: (tokens, onStoreCommitted) =>
-                MCPTokenStorage.storeTokens({
-                  ...tokenMethods,
-                  flowManager,
-                  userId: USER_ID,
-                  serverName: SERVER_NAME,
-                  tokens,
-                  clientInfo: metadata.clientInfo,
-                  metadata: MCPOAuthHandler.buildStoredClientMetadata(
-                    metadata.metadata,
-                    metadata.resourceMetadata,
-                    metadata.serverUrl,
-                    metadata.clientSource,
-                  ),
-                  onStoreCommitted: async (stored) => {
-                    await onStoreCommitted(stored);
-                    published = true;
-                    // Completion wakes the token waiter before storeTokens releases its lease.
-                    // It must not consume the refresh token while rollback is still possible.
-                    await waitFor(() => waiterReachedFence);
-                    expect(
-                      server.tokenRequests.filter((r) => r.grantType === 'refresh_token'),
-                    ).toHaveLength(0);
-                  },
-                }),
-            },
-            {
-              ensureServerActive: async () => true,
-              inactiveServerError: () => new Error('Server deleted'),
-              invalidateRecoveryGeneration: async () => 'callback-publication',
-              flowManager,
-              retryDelaysMs: [0],
-            },
-          );
-        },
-      );
+    let openingStarted = false;
+    let urlStarted = false;
+    let releaseOpening!: () => void;
+    let releaseURL!: () => void;
+    const opening = new Promise<void>((resolve) => {
+      releaseOpening = resolve;
     });
-    connection = await MCPConnectionFactory.create(basic, { ...options, oauthStart });
+    const url = new Promise<void>((resolve) => {
+      releaseURL = resolve;
+    });
+    const publishPrompt = createOAuthCallback({
+      runStepEmitter: async () => {
+        openingStarted = true;
+        await opening;
+      },
+      runStepDeltaEmitter: async () => {
+        urlStarted = true;
+        await url;
+      },
+    });
+    const oauthStart = jest.fn(
+      async (authorizationUrl: string, publicationOptions?: t.OAuthStartOptions) => {
+        await publishPrompt(authorizationUrl, publicationOptions);
+        // Follow the actual authorization URL (including PKCE), then use the same exchange and
+        // persistence transaction as the callback route. Only the elapsed lifetime is injected.
+        const response = await fetch(authorizationUrl, { redirect: 'manual' });
+        const code = new URL(response.headers.get('location')!).searchParams.get('code')!;
+        const flowId = MCPOAuthHandler.generateFlowId(USER_ID, SERVER_NAME);
+        const state = await flowManager.getFlowState(flowId, 'mcp_oauth');
+        const metadata = state!.metadata as MCPOAuthFlowMetadata;
+        const tokenFlowId = MCPOAuthHandler.generateTokenFlowId(USER_ID, SERVER_NAME);
+        await flowManager.initFlow(tokenFlowId, 'mcp_get_tokens');
+        waitingTokens = new TokenLoadingFactory(basic, options).loadTokens();
+        void waitingTokens.catch(() => undefined);
+
+        await MCPOAuthHandler.completeOAuthFlow(
+          flowId,
+          code,
+          flowManager,
+          {},
+          async (exchanged, completeAuthorization) => {
+            server.issuedTokens.delete(exchanged.access_token);
+            return persistMCPAuthorizationTransaction<MCPOAuthTokens>(
+              {
+                scope: { userId: USER_ID, serverName: SERVER_NAME },
+                flowIds: [flowId, MCPOAuthHandler.generateTokenFlowId(USER_ID, SERVER_NAME)],
+                tokens: { ...exchanged, expires_at: Date.now() - 1000 },
+                completeAuthorization: completeAuthorization!,
+                persistTokens: (tokens, onStoreCommitted) =>
+                  MCPTokenStorage.storeTokens({
+                    ...tokenMethods,
+                    flowManager,
+                    userId: USER_ID,
+                    serverName: SERVER_NAME,
+                    tokens,
+                    clientInfo: metadata.clientInfo,
+                    metadata: MCPOAuthHandler.buildStoredClientMetadata(
+                      metadata.metadata,
+                      metadata.resourceMetadata,
+                      metadata.serverUrl,
+                      metadata.clientSource,
+                    ),
+                    onStoreCommitted: async (stored) => {
+                      await onStoreCommitted(stored);
+                      published = true;
+                      // Completion wakes the token waiter before storeTokens releases its lease.
+                      // It must not consume the refresh token while rollback is still possible.
+                      await waitFor(() => waiterReachedFence);
+                      expect(
+                        server.tokenRequests.filter((r) => r.grantType === 'refresh_token'),
+                      ).toHaveLength(0);
+                    },
+                  }),
+              },
+              {
+                ensureServerActive: async () => true,
+                inactiveServerError: () => new Error('Server deleted'),
+                invalidateRecoveryGeneration: async () => 'callback-publication',
+                flowManager,
+                retryDelaysMs: [0],
+              },
+            );
+          },
+        );
+      },
+    );
+    const connecting = MCPConnectionFactory.create(basic, { ...options, oauthStart });
+    void connecting.catch(() => undefined);
+    let openingFenced = false;
+    let urlFenced = false;
+    try {
+      await waitFor(() => openingStarted);
+      const duringOpening = await flowManager.acquireLease(
+        getMCPOAuthLeaseId(USER_ID, SERVER_NAME),
+        { advanceGeneration: true, waitMs: 0 },
+      );
+      openingFenced = duringOpening == null;
+      await duringOpening?.release();
+      releaseOpening();
+      await waitFor(() => urlStarted);
+      const duringURL = await flowManager.acquireLease(getMCPOAuthLeaseId(USER_ID, SERVER_NAME), {
+        advanceGeneration: true,
+        waitMs: 0,
+      });
+      urlFenced = duringURL == null;
+      await duringURL?.release();
+    } finally {
+      releaseOpening();
+      releaseURL();
+    }
+    connection = await connecting;
+    expect(openingFenced).toBe(true);
+    expect(urlFenced).toBe(true);
     const loaded = await waitingTokens;
     expect(loaded).not.toBeNull();
     expect(server.issuedTokens.has(loaded!.access_token)).toBe(true);
@@ -918,6 +988,7 @@ describe('MCPConnectionFactory OAuth against real SDK Streamable HTTP server', (
         await connection.disconnect();
         await connection.connect();
         expect(loaded?.credential_set_id).toBe(connection.getOAuthCredentialSetId());
+        expect(connection.getOAuthApprovalEpoch()).toBe(initial.credential_set_id);
         expect((await connection.fetchTools()).some((tool) => tool.name === 'echo')).toBe(true);
       } finally {
         releasePublication();
@@ -1082,12 +1153,15 @@ describe('MCPConnectionFactory OAuth against real SDK Streamable HTTP server', (
         useSSRFProtection: false,
       }),
     } as unknown as MCPServersRegistry);
-    const oauthStart = jest.fn(async (): Promise<void> => {
-      const authorizedTokens = await issueTokens(server);
-      const storedTokens = await storeTokens(tokenStore, server, authorizedTokens);
-      const flowId = MCPOAuthHandler.generateFlowId(USER_ID, SERVER_NAME);
-      await flowManager.completeFlow(flowId, 'mcp_oauth', storedTokens);
-    });
+    const oauthStart = jest.fn(
+      async (_url: string, options?: t.OAuthStartOptions): Promise<void> => {
+        options?.onPublished?.();
+        const authorizedTokens = await issueTokens(server);
+        const storedTokens = await storeTokens(tokenStore, server, authorizedTokens);
+        const flowId = MCPOAuthHandler.generateFlowId(USER_ID, SERVER_NAME);
+        await flowManager.completeFlow(flowId, 'mcp_oauth', storedTokens);
+      },
+    );
 
     try {
       await expect(
@@ -1217,5 +1291,552 @@ describe('MCPConnectionFactory OAuth against real SDK Streamable HTTP server', (
     const authorizationUrl = new URL(oauthStart.mock.calls[0][0]);
     expect(authorizationUrl.searchParams.get('resource')).toBe(server.resourceUrl);
     expect(authorizationUrl.searchParams.get('scope')).toBe('write');
+  });
+
+  function scheduleProbe(tokenMethods: TokenMethods, flowManager = createFlowManager()) {
+    const config: t.ParsedServerConfig = {
+      type: 'streamable-http',
+      url: server.url,
+      requiresOAuth: true,
+    };
+    jest.spyOn(MCPServersRegistry, 'getInstance').mockReturnValue({
+      isAppServerConfig: async () => false,
+      isHiddenFromPrincipal: async () => false,
+      resolveAllowlists: async () => ({
+        allowedDomains: [new URL(server.url).host],
+        allowedAddresses: [new URL(server.url).host],
+        useSSRFProtection: true,
+      }),
+    } as unknown as MCPServersRegistry);
+    const manager = new MCPManager();
+    const preflight = createScheduleMCPPreflight({
+      resolveAgentGraphAccess: async () => {
+        throw new Error('Unexpected agent graph lookup');
+      },
+      getAgentGraphNodes: async () => [
+        {
+          id: 'agent',
+          provider: 'openAI',
+          model: 'gpt-test',
+          tools: [`echo${Constants.mcp_delimiter}${SERVER_NAME}`],
+        },
+      ],
+      getModelsConfig: async () => ({ openAI: ['gpt-test'] }),
+      getRoleByName: async () =>
+        ({
+          permissions: { [PermissionTypes.MCP_SERVERS]: { [Permissions.USE]: true } },
+        }) as IRole,
+      getUser: async (id) =>
+        ({ id, tenantId: tenantStorage.getStore()?.tenantId, role: 'USER' }) as IUser,
+      getAppConfig: async () => ({
+        config: {},
+        fileStrategy: FileSources.local,
+        imageOutputType: 'png',
+        endpoints: { agents: { capabilities: [AgentCapabilities.tools] } },
+      }),
+      ensureConfigServers: async () => ({}),
+      getServerConfigs: async () => ({ [SERVER_NAME]: config }),
+      findPluginAuthsByKeys: async () => [],
+      connect: (options) =>
+        manager.getConnection({
+          ...options,
+          flowManager,
+          tokenMethods,
+        }),
+    });
+    return (user: { id: string; tenantId?: string }) =>
+      preflight('agent', user, { concurrency: 1, scheduleId: 'schedule' });
+  }
+
+  describe('scheduled readiness with stored direct OAuth', () => {
+    it('does not reuse a stored direct OAuth grant across schedule owners or tenants', async () => {
+      const mongo = await MongoMemoryServer.create();
+      try {
+        await mongoose.connect(mongo.getUri(), { autoIndex: false });
+        createModels(mongoose);
+        const methods = createMethods(mongoose);
+        const owner = { id: new mongoose.Types.ObjectId().toString(), tenantId: 'tenant-a' };
+        const other = { id: new mongoose.Types.ObjectId().toString(), tenantId: owner.tenantId };
+        const sameId = { ...owner, tenantId: 'tenant-b' };
+        const authorized: string[] = [];
+        server = await createOAuthMCPServer({
+          issueRefreshTokens: true,
+          requireResourceParameter: true,
+          onResourceRequest: ({ headers }) => {
+            if (headers.authorization) authorized.push(headers.authorization);
+          },
+        });
+        const tokens = await issueTokens(server);
+        await tenantStorage.run({ tenantId: owner.tenantId, userId: owner.id }, async () => {
+          await storeTokens(methods, server, tokens, 'read', owner.id);
+        });
+        const probe = scheduleProbe(methods);
+        const check = (principal: typeof owner) =>
+          tenantStorage.run({ tenantId: principal.tenantId, userId: principal.id }, async () =>
+            probe(principal),
+          );
+        const ready = [{ server: SERVER_NAME, status: 'ready' }];
+        await expect(check(owner)).resolves.toEqual(ready);
+        expect(authorized).toContain(`Bearer ${tokens.access_token}`);
+        authorized.length = 0;
+        for (const principal of [other, sameId]) {
+          await expect(check(principal)).rejects.toMatchObject({
+            code: 'mcp_reauth_required',
+            outcomes: [{ server: SERVER_NAME, status: 'mcp_reauth_required' }],
+          });
+        }
+        expect(authorized).toEqual([]);
+        expect(server.tokenRequests.map(({ grantType }) => grantType)).toEqual([
+          'authorization_code',
+        ]);
+        await expect(check(owner)).resolves.toEqual(ready);
+      } finally {
+        await mongoose.disconnect();
+        await mongo.stop();
+      }
+    }, 30_000);
+
+    it.each([
+      { grant: 'fresh', status: 'ready', refreshes: 0 },
+      { grant: 'expired', status: 'ready', refreshes: 1 },
+      { grant: 'absent', status: 'mcp_reauth_required', refreshes: 0 },
+      { grant: 'revoked', status: 'mcp_reauth_required', refreshes: 1 },
+      { grant: 'no refresh token', status: 'mcp_reauth_required', refreshes: 0 },
+      { grant: 'provider unavailable', status: 'mcp_unavailable', refreshes: 1 },
+      { grant: 'store unavailable', status: 'mcp_unavailable', refreshes: 0 },
+    ])('reports $status when the grant is $grant', async ({ grant, status, refreshes }) => {
+      const detail = 'sentinel provider or store detail';
+      server = await createOAuthMCPServer({
+        issueRefreshTokens: grant !== 'no refresh token',
+        rotateRefreshTokens: true,
+        requireResourceParameter: true,
+        refreshFailure: () => {
+          if (grant === 'revoked') return { status: 400, body: '{"error":"invalid_grant"}' };
+          if (grant === 'provider unavailable') {
+            return {
+              status: 503,
+              body: JSON.stringify({ error: 'temporarily_unavailable', error_description: detail }),
+            };
+          }
+        },
+      });
+      if (grant !== 'absent') {
+        const tokens = await issueTokens(server);
+        await storeTokens(tokenStore, server, {
+          ...tokens,
+          expires_at: grant === 'fresh' ? tokens.expires_at : Date.now() - 1000,
+        });
+      }
+      const findToken: TokenMethods['findToken'] = async (...args) => {
+        if (grant === 'store unavailable') throw new Error(detail);
+        return tokenStore.findToken(...args);
+      };
+      const check = () =>
+        scheduleProbe({
+          findToken,
+          createToken: tokenStore.createToken,
+          replaceTokenIfCurrent: async () => {
+            throw new Error('Unexpected conditional token replacement');
+          },
+          updateToken: tokenStore.updateToken,
+          deleteTokens: tokenStore.deleteTokens,
+        })({ id: USER_ID });
+
+      const outcomes = [{ server: SERVER_NAME, status }];
+      if (status === 'ready') {
+        await expect(check()).resolves.toEqual(outcomes);
+        await expect(check()).resolves.toEqual(outcomes);
+      } else {
+        await expect(check()).rejects.toMatchObject({
+          code: status,
+          outcomes,
+          message: `${status}: ${JSON.stringify(outcomes)}`,
+        });
+      }
+      expect(
+        server.tokenRequests.filter((request) => request.grantType === 'refresh_token'),
+      ).toHaveLength(refreshes);
+      expect(
+        server.tokenRequests.filter((request) => request.grantType === 'authorization_code'),
+      ).toHaveLength(grant === 'absent' ? 0 : 1);
+    });
+  });
+
+  describe('a caller nobody can sign in for', () => {
+    const user = { id: USER_ID } as IUser;
+    const reauthRequired = { name: 'OAuthPromptUnattendedError', code: 'mcp_reauth_required' };
+    let restore: Array<() => void> = [];
+
+    afterEach(() => {
+      for (const undo of restore) undo();
+      restore = [];
+    });
+
+    function deferred() {
+      let resolve!: () => void;
+      const promise = new Promise<void>((done) => (resolve = done));
+      return { promise, resolve };
+    }
+
+    /** The registry, as far as opening a connection to the test server asks it. */
+    function allowServer(): void {
+      const registrySpy = jest.spyOn(MCPServersRegistry, 'getInstance').mockReturnValue({
+        isAppServerConfig: jest.fn().mockResolvedValue(false),
+        isHiddenFromPrincipal: jest.fn().mockResolvedValue(false),
+        resolveAllowlists: jest.fn().mockResolvedValue({
+          allowedDomains: [new URL(server.url).host],
+          allowedAddresses: [new URL(server.url).host],
+          useSSRFProtection: true,
+        }),
+      } as unknown as MCPServersRegistry);
+      restore.push(() => registrySpy.mockRestore());
+    }
+
+    /** A live connection whose access token the resource has since revoked. */
+    async function connectThenRevoke(options: OAuthTestServerOptions = {}) {
+      server = await createOAuthMCPServer({
+        issueRefreshTokens: true,
+        requireResourceParameter: true,
+        tokenScopes: ['read'],
+        scopesSupported: ['read'],
+        ...options,
+      });
+      const initialTokens = await issueTokens(server);
+      await storeTokens(tokenStore, server, initialTokens);
+      const flowManager = createFlowManager();
+      const tokenMethods = {
+        findToken: tokenStore.findToken,
+        createToken: tokenStore.createToken,
+        replaceTokenIfCurrent: jest.fn(),
+        updateToken: tokenStore.updateToken,
+        deleteTokens: tokenStore.deleteTokens,
+      };
+      const serverConfig = {
+        type: 'streamable-http' as const,
+        url: server.url,
+        initTimeout: 15000,
+        requiresOAuth: true,
+      };
+      connection = await MCPConnectionFactory.create(
+        { serverName: SERVER_NAME, serverConfig },
+        { useOAuth: true, user, flowManager, tokenMethods },
+      );
+      server.issuedTokens.delete(initialTokens.access_token);
+      const isConnectedSpy = jest.spyOn(connection, 'isConnected').mockResolvedValueOnce(true);
+      const manager = new MCPManager();
+      jest.spyOn(manager, 'getConnection').mockResolvedValue(connection);
+      const registrySpy = jest.spyOn(MCPServersRegistry, 'getInstance').mockReturnValue({
+        isAppServerConfig: jest.fn().mockResolvedValue(false),
+        isHiddenFromPrincipal: jest.fn().mockResolvedValue(false),
+        resolveAllowlists: jest.fn().mockResolvedValue({
+          allowedDomains: null,
+          allowedAddresses: null,
+          useSSRFProtection: false,
+        }),
+      } as unknown as MCPServersRegistry);
+      restore.push(
+        () => isConnectedSpy.mockRestore(),
+        () => registrySpy.mockRestore(),
+      );
+
+      const callTool = (
+        overrides: Partial<Parameters<MCPManager['callTool']>[0]> = {},
+      ): Promise<t.FormattedToolResponse> =>
+        manager.callTool({
+          user,
+          serverName: SERVER_NAME,
+          serverConfig,
+          toolName: 'echo',
+          toolArguments: { message: 'unattended' },
+          provider: 'openai',
+          flowManager,
+          tokenMethods,
+          ...overrides,
+        });
+      /** What the owner does in the browser: authorize, then the callback completes the flow. */
+      const completeSignIn = async () => {
+        const stored = await storeTokens(tokenStore, server, await issueTokens(server));
+        await flowManager.completeFlow(
+          MCPOAuthHandler.generateFlowId(USER_ID, SERVER_NAME),
+          'mcp_oauth',
+          stored,
+        );
+      };
+      /** The owner's browser: shown the prompt, signs in only when the test says so. */
+      const shown = deferred();
+      const signIn = deferred();
+      const ownerOAuthStart = jest.fn(
+        async (_url: string, startOptions?: t.OAuthStartOptions): Promise<void> => {
+          startOptions?.onPublished?.();
+          shown.resolve();
+          await signIn.promise;
+          await completeSignIn();
+        },
+      );
+      const refreshes = () =>
+        server.tokenRequests.filter((request) => request.grantType === 'refresh_token').length;
+      return { callTool, ownerOAuthStart, shown, signIn, refreshes };
+    }
+
+    it('does not start a sign-in or wait for one when it opens a connection', async () => {
+      server = await createOAuthMCPServer({ requireResourceParameter: true });
+      allowServer();
+      const neverPublished = jest.fn();
+
+      await expect(
+        new MCPManager().getUserConnection({
+          serverName: SERVER_NAME,
+          user,
+          serverConfig: {
+            type: 'streamable-http',
+            url: server.url,
+            initTimeout: 15000,
+            requiresOAuth: true,
+          },
+          flowManager: createFlowManager(),
+          tokenMethods: {
+            findToken: tokenStore.findToken,
+            createToken: tokenStore.createToken,
+            replaceTokenIfCurrent: jest.fn(),
+            updateToken: tokenStore.updateToken,
+            deleteTokens: tokenStore.deleteTokens,
+          },
+          oauthStart: neverPublished,
+          unattended: true,
+        }),
+      ).rejects.toMatchObject(reauthRequired);
+
+      /** Unguarded, this call publishes the prompt and waits out the OAuth handling timeout. */
+      expect(neverPublished).not.toHaveBeenCalled();
+    });
+
+    describe('when it opens a connection and returns on sign-in, as a tool load does', () => {
+      const flowId = MCPOAuthHandler.generateFlowId(USER_ID, SERVER_NAME);
+
+      async function signInRequired() {
+        server = await createOAuthMCPServer({ requireResourceParameter: true });
+        allowServer();
+        const flowManager = createFlowManager();
+        const manager = new MCPManager();
+        const open = (options: Pick<t.UserMCPConnectionOptions, 'unattended' | 'oauthStart'>) =>
+          manager.getUserConnection({
+            serverName: SERVER_NAME,
+            user,
+            serverConfig: {
+              type: 'streamable-http',
+              url: server.url,
+              initTimeout: 15000,
+              requiresOAuth: true,
+            },
+            flowManager,
+            tokenMethods: {
+              findToken: tokenStore.findToken,
+              createToken: tokenStore.createToken,
+              replaceTokenIfCurrent: jest.fn(),
+              updateToken: tokenStore.updateToken,
+              deleteTokens: tokenStore.deleteTokens,
+            },
+            returnOnOAuth: true,
+            ...options,
+          });
+        /** The owner's own run, attended: shown the prompt, which stays open for them. */
+        const ownerPrompt = async () => {
+          const shown = deferred();
+          const owner = open({
+            oauthStart: async (_url, startOptions) => {
+              startOptions?.onPublished?.();
+              shown.resolve();
+            },
+          }).catch(() => undefined);
+          await shown.promise;
+          await owner;
+          expect((await flowManager.getFlowState(flowId, 'mcp_oauth'))?.status).toBe('PENDING');
+        };
+        return { open, flowManager, ownerPrompt };
+      }
+
+      it('needs sign-in when no sign-in is open for the server', async () => {
+        const { open } = await signInRequired();
+        const neverPublished = jest.fn();
+        const error = await open({ unattended: true, oauthStart: neverPublished }).catch(
+          (reason: unknown) => reason,
+        );
+        expect(error).toMatchObject(reauthRequired);
+        expect(mcpFailure({ error })).toEqual({ status: 'mcp_reauth_required' });
+        expect(neverPublished).not.toHaveBeenCalled();
+      });
+
+      it("needs sign-in while the owner's sign-in is open", async () => {
+        const { open, ownerPrompt } = await signInRequired();
+        await ownerPrompt();
+        const error = await open({ unattended: true }).catch((reason: unknown) => reason);
+        expect(error).toMatchObject(reauthRequired);
+        expect(mcpFailure({ error })).toEqual({ status: 'mcp_reauth_required' });
+      });
+
+      it("needs sign-in when the owner's sign-in ends as the caller reaches it", async () => {
+        const { open, flowManager, ownerPrompt } = await signInRequired();
+        await ownerPrompt();
+        // The owner's wait ends right after the caller's connection first finds their prompt open.
+        const read = flowManager.getFlowState.bind(flowManager);
+        let reads = 0;
+        jest.spyOn(flowManager, 'getFlowState').mockImplementation(async (id, type) => {
+          const state = await read(id, type);
+          if (id === flowId && state?.status === 'PENDING' && ++reads === 1) {
+            await flowManager.failFlow(flowId, 'mcp_oauth', 'sign-in wait timed out');
+          }
+          return state;
+        });
+
+        const error = await open({ unattended: true }).catch((reason: unknown) => reason);
+
+        expect(reads).toBeGreaterThan(0);
+        expect(error).toMatchObject(reauthRequired);
+        expect(mcpFailure({ error })).toEqual({ status: 'mcp_reauth_required' });
+      });
+
+      describe('for a run started by an event an API key posted', () => {
+        const agentId = 'agent_a';
+
+        /** The tool load of such a run, opening the server as its trusted context says to. */
+        async function eventRun(
+          mcpStrict: boolean,
+          open: Awaited<ReturnType<typeof signInRequired>>['open'],
+        ) {
+          const req = {
+            user: { id: USER_ID },
+            ...asTurn({ triggered: true }),
+            body: {
+              agent_id: agentId,
+              clientRequestId: 'trigger_abc',
+              agentTrigger: {
+                event: {
+                  id: 'event-1',
+                  type: 'review.submitted',
+                  occurredAt: 1_000,
+                  source: { type: 'remote_api_key', id: 'key-1' },
+                },
+              },
+            },
+          };
+          const run = createTriggerExecutionContext(req);
+          const deps = { getAgentApiKeyById: async () => ({ mcpStrict }) };
+          await resolveEventMCPStrict(req, null, deps, run);
+          const context = getMCPRequestContext(req, undefined, { cleanupOnResponse: false });
+          const prompted = jest.fn();
+          const error = await open({ unattended: run?.unattended, oauthStart: prompted }).catch(
+            (reason: unknown) => reason,
+          );
+          noteMCPLoadFailure(context, SERVER_NAME, { error });
+          endMCPLoad(context, agentId, [{ server: SERVER_NAME, listed: false }]);
+          // The run has a generation stream, which is what an attended run is prompted on.
+          const waits = shouldAwaitOAuthSignIn({
+            streamId: 'stream-1',
+            unattended: run?.unattended,
+            pending: 1,
+          });
+          return { req, prompted, waits };
+        }
+
+        const needsSignIn = { server: SERVER_NAME, agentId, status: 'mcp_reauth_required' };
+
+        it.each([
+          ['no sign-in is open', false],
+          ["the owner's sign-in is open", true],
+        ])('goes on without the server, named on the run, when %s', async (_label, opened) => {
+          const { open, ownerPrompt } = await signInRequired();
+          if (opened) await ownerPrompt();
+
+          const { req, prompted, waits } = await eventRun(false, open);
+
+          expect(prompted).not.toHaveBeenCalled();
+          expect(waits).toBe(false);
+          expect(checkMCPLoad(req)).toEqual([{ ...needsSignIn, skipped: true }]);
+          expect(getMCPLoad(req)).toEqual([{ ...needsSignIn, skipped: true }]);
+        });
+
+        it('is refused before it starts when its key is strict', async () => {
+          const { open } = await signInRequired();
+
+          const { req, prompted, waits } = await eventRun(true, open);
+
+          expect(prompted).not.toHaveBeenCalled();
+          expect(waits).toBe(false);
+          expect(() => checkMCPLoad(req)).toThrow(
+            expect.objectContaining({ code: 'mcp_reauth_required', outcomes: [needsSignIn] }),
+          );
+          expect(getMCPLoad(req)).toEqual([needsSignIn]);
+        });
+      });
+    });
+
+    it('fails a rejected tool call that only a person could recover', async () => {
+      const { callTool, refreshes } = await connectThenRevoke({ rejectRefreshTokens: 10 });
+      const neverPublished = jest.fn();
+
+      await expect(
+        callTool({ unattended: true, oauthStart: neverPublished }),
+      ).rejects.toMatchObject(reauthRequired);
+
+      expect(refreshes()).toBe(1);
+      expect(neverPublished).not.toHaveBeenCalled();
+    });
+
+    it('still recovers through a silent refresh', async () => {
+      const { callTool, refreshes } = await connectThenRevoke();
+      const neverPublished = jest.fn();
+
+      await expect(
+        callTool({ unattended: true, oauthStart: neverPublished }),
+      ).resolves.toBeDefined();
+
+      expect(refreshes()).toBe(1);
+      expect(neverPublished).not.toHaveBeenCalled();
+    });
+
+    it("leaves the owner's open sign-in running and does not wait on it", async () => {
+      const { callTool, ownerOAuthStart, shown, signIn } = await connectThenRevoke({
+        rejectRefreshTokens: 1,
+      });
+
+      const ownerCall = callTool({ oauthStart: ownerOAuthStart });
+      await shown.promise;
+
+      await expect(callTool({ unattended: true })).rejects.toMatchObject(reauthRequired);
+      expect(ownerOAuthStart).toHaveBeenCalledTimes(1);
+
+      signIn.resolve();
+      await expect(ownerCall).resolves.toBeDefined();
+    });
+
+    it('leaves a shared recovery when it stops being silent', async () => {
+      const refreshHeld = deferred();
+      const releaseRefresh = deferred();
+      const { callTool, ownerOAuthStart, shown, signIn } = await connectThenRevoke({
+        rejectRefreshTokens: 1,
+        refreshGate: () => {
+          refreshHeld.resolve();
+          return releaseRefresh.promise;
+        },
+      });
+
+      const ownerCall = callTool({ oauthStart: ownerOAuthStart });
+      await refreshHeld.promise;
+      let outcome: unknown;
+      const unattendedCall = callTool({ unattended: true }).then(
+        () => (outcome = 'resolved'),
+        (error) => (outcome = error),
+      );
+      await new Promise((resolve) => setTimeout(resolve, 50));
+      expect(outcome).toBeUndefined();
+
+      releaseRefresh.resolve();
+      await unattendedCall;
+      expect(outcome).toMatchObject(reauthRequired);
+      await shown.promise;
+
+      signIn.resolve();
+      await expect(ownerCall).resolves.toBeDefined();
+    });
   });
 });

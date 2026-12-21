@@ -21,6 +21,11 @@ describe('outbound timeouts', () => {
     );
   });
 
+  it('bounds directory verification by a configurable finite budget', () => {
+    expect(getOutboundTimeoutMs(undefined, 'directoryMs')).toBe(30_000);
+    expect(getOutboundTimeoutMs({ timeouts: { directoryMs: 50 } }, 'directoryMs')).toBe(50);
+  });
+
   it('uses the configured value when present', () => {
     expect(getOutboundTimeoutMs({ timeouts: { moderationMs: 2_500 } }, 'moderationMs')).toBe(2_500);
   });
@@ -153,6 +158,18 @@ describe('createSpeechBudget', () => {
     expect(first.signal.aborted).toBe(true);
     expect(second.signal.aborted).toBe(true);
     expect(next().signal.aborted).toBe(true);
+  });
+
+  it('combines a per-request signal with the shared disconnect signal', () => {
+    const close = new AbortController();
+    const run = new AbortController();
+    const next = createSpeechBudget({ timeouts: { speechMs: 2_000 } }, close.signal);
+    const budget = next(run.signal);
+
+    expect(budget.signal.aborted).toBe(false);
+    run.abort(new Error('stop prefetch'));
+    expect(budget.signal.aborted).toBe(true);
+    expect(close.signal.aborted).toBe(false);
   });
 });
 

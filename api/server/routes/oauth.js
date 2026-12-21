@@ -1,18 +1,17 @@
 // file deepcode ignore NoRateLimitingForLogin: Rate limiting is handled by the `loginLimiter` middleware
 const express = require('express');
+const { samlRelay } = require('~/strategies/samlStrategy');
 const passport = require('passport');
 const { randomState } = require('openid-client');
 const { logger } = require('@librechat/data-schemas');
 const { ErrorTypes } = require('librechat-data-provider');
 const {
-  buildOAuthFailureLog,
   TENANT_CONTEXT_REQUIRED,
+  createOAuthErrorHandler,
   createPreAuthTenantGuard,
   requirePreAuthTenantContext,
   createOpenIDCallbackAuthenticator,
   createSetBalanceConfig,
-  getOAuthFailureMessage,
-  redirectToAuthFailure,
 } = require('@librechat/api');
 const {
   checkDomainAllowed,
@@ -56,21 +55,7 @@ const authenticateOpenIDCallback = createOpenIDCallbackAuthenticator({
   ...authFailureRedirectOptions,
 });
 
-router.get('/error', (req, res) => {
-  /** A single error message is pushed by passport when authentication fails. */
-  const errorMessage = getOAuthFailureMessage(req);
-  logger.warn(
-    '[OAuth] Authentication failed',
-    buildOAuthFailureLog({
-      provider: 'unknown',
-      req,
-      info: { message: errorMessage },
-      defaultMessage: errorMessage,
-    }),
-  );
-
-  redirectToAuthFailure(res, authFailureRedirectOptions);
-});
+router.get('/error', createOAuthErrorHandler({ logger, ...authFailureRedirectOptions }));
 
 /**
  * Google Routes
@@ -219,17 +204,17 @@ router.post(
 /**
  * SAML Routes
  */
-router.get(
-  '/saml',
-  requirePreAuthTenantContext,
+router.get('/saml', requirePreAuthTenantContext, samlRelay.start, (req, res, next) =>
   passport.authenticate('saml', {
     session: false,
-  }),
+    additionalParams: { RelayState: req.oauthState },
+  })(req, res, next),
 );
 
 router.post(
   '/saml/callback',
   requireCallbackTenant,
+  samlRelay.verify(`${domains.client}/oauth/error`),
   passport.authenticate('saml', {
     failureRedirect: `${domains.client}/oauth/error`,
     failureMessage: true,

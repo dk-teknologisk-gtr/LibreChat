@@ -7,6 +7,7 @@ import {
   canUseAppConnection,
   canBackfillSharedServerInstructions,
   getMissingRuntimeBodyPlaceholderFields,
+  getMCPAgentConnectionKey,
   hasRuntimeUrlPlaceholders,
   isUserSourced,
   requiresEphemeralUserConnection,
@@ -31,7 +32,11 @@ import {
   requiresScheduledMCPBearerConnection,
   isScheduledMCPBearer,
 } from '~/schedules/bearer';
-import { MCPAuthenticationRejectedError, createScheduledMCPTransportError } from '~/mcp/errors';
+import {
+  MCPAuthenticationRejectedError,
+  createScheduledMCPTransportError,
+  isAuthorizationRequired,
+} from '~/mcp/errors';
 import { resolveDirectOpenIDBearerConfig, usesDirectOpenIDBearerRecovery } from '~/mcp/openid';
 import { MCPServersRegistry } from '~/mcp/registry/MCPServersRegistry';
 import { ConnectionsRepository } from '~/mcp/ConnectionsRepository';
@@ -45,6 +50,7 @@ import { isMCPDomainAllowed } from '~/auth/domain';
 import { getMCPRequestSignal } from './request';
 import { MCPConnection } from './connection';
 import { mcpConfig } from './mcpConfig';
+import { UserCycles } from './cycles';
 import { isEnabled } from '~/utils';
 
 type PendingConnection = {
@@ -52,7 +58,15 @@ type PendingConnection = {
   oauth: OAuthLifecycleRelay;
   directBearerRecoveryState: t.DirectBearerRecoveryState;
   configGeneration: string;
+  guard: ConnectionCreationGuard;
+  customUserVars?: t.UserMCPConnectionOptions['customUserVars'];
   signal?: AbortSignal;
+};
+
+type CatalogRefresh = {
+  count: number;
+  done: Promise<void>;
+  resolve: () => void;
 };
 
 type ResolvedUserMCPConnectionOptions = Omit<
@@ -75,16 +89,37 @@ type ConnectionTeardownOptions = {
   /** The creation that requested the teardown; it is fenced by its own replacement. */
   preservedCreation?: ConnectionCreationGuard;
   reason?: ConnectionTeardownReason;
+  /** A cache rotation of unknown cause fences retries, but joiners can adopt this result. */
+  adoptPendingResult?: boolean;
   /** Limits an internal lifecycle teardown to one negotiated session. */
   capabilityProfile?: MCPClientCapabilityProfile;
 };
 
-type ConnectionCreationGuard = { cancelledBy: ConnectionTeardownReason | null };
+type ConnectionCreationGuard = {
+  cancelledBy: ConnectionTeardownReason | 'publication' | null;
+  joined?: ConnectionCreationGuard;
+  retiredPublication?: boolean;
+};
 
 type ConnectionMutationFence = {
-  assertCurrent: () => void;
+  assertCurrent: (result?: MCPConnection) => void;
   release: () => void;
 };
+
+function sameCustomUserVars(
+  left: PendingConnection['customUserVars'],
+  right: PendingConnection['customUserVars'],
+): boolean {
+  if (left === right) return true;
+  if (!left || !right) return false;
+  const keys = Object.keys(left);
+  return (
+    keys.length === Object.keys(right).length &&
+    keys.every(
+      (key) => Object.prototype.hasOwnProperty.call(right, key) && left[key] === right[key],
+    )
+  );
+}
 
 /** Signals that a teardown fenced an in-flight creation before it could finish. */
 class ConnectionCreationCancelledError extends Error {
@@ -149,6 +184,8 @@ export abstract class UserConnectionManager {
     t.DirectBearerRecoveryState
   >();
 
+  /** Reconnect counts of user connections, kept across the connections they replace. */
+  protected readonly cycles: UserCycles = new UserCycles();
   private readonly connectionBorrowers = new WeakMap<MCPConnection, number>();
   private readonly connectionBorrowerDrainWaiters = new WeakMap<MCPConnection, Set<() => void>>();
   private readonly deferredConnectionDisposalHolds = new WeakMap<MCPConnection, number>();
@@ -157,6 +194,8 @@ export abstract class UserConnectionManager {
   private readonly activeConnectionCreations: Map<string, Set<ConnectionCreationGuard>> = new Map();
   /** Serializes explicit durable replacements without coalescing their callers. */
   private readonly forceNewConnectionQueues: Map<string, Promise<void>> = new Map();
+  /** Explicit reconnects, keyed by user and server, that will republish the tool catalog. */
+  private readonly catalogRefreshes: Map<string, CatalogRefresh> = new Map();
   /** Fences durable connections whose credentials were invalidated on another replica. */
   protected readonly toolPublicationGenerations: WeakMap<MCPConnection, string> = new WeakMap();
   /** Binds a durable connection to the stored config that created it, independently of Redis. */
@@ -178,6 +217,11 @@ export abstract class UserConnectionManager {
   /** Returns the config identity captured when a durable connection was created. */
   public getToolConfigGeneration(connection: MCPConnection): string | undefined {
     return this.toolConfigGenerations.get(connection);
+  }
+
+  /** Whether distributed lease renewal marked this durable connection as superseded. */
+  protected hasLostToolPublicationLease(connection: MCPConnection): boolean {
+    return this.lostToolPublicationLeases.has(connection);
   }
 
   protected getSuppliedConnectionTarget({
@@ -235,6 +279,46 @@ export abstract class UserConnectionManager {
     };
   }
 
+  /**
+   * Marks an explicit reconnect that drops this server's connection and catalog, then
+   * republishes both. A catalog read that finds no connection meanwhile waits for it rather
+   * than opening a second connection of its own. Returns an idempotent release.
+   */
+  public beginCatalogRefresh(userId: string, serverName: string): () => void {
+    const key = `${userId}:${serverName}`;
+    let refresh = this.catalogRefreshes.get(key);
+    if (!refresh) {
+      let resolve: () => void = () => undefined;
+      const done = new Promise<void>((settle) => {
+        resolve = settle;
+      });
+      refresh = { count: 0, done, resolve };
+      this.catalogRefreshes.set(key, refresh);
+    }
+    const entry = refresh;
+    entry.count += 1;
+    let released = false;
+    return () => {
+      if (released) {
+        return;
+      }
+      released = true;
+      entry.count -= 1;
+      if (entry.count > 0) {
+        return;
+      }
+      if (this.catalogRefreshes.get(key) === entry) {
+        this.catalogRefreshes.delete(key);
+      }
+      entry.resolve();
+    };
+  }
+
+  /** Settles when every reconnect running for this server has released, or undefined if none. */
+  protected getCatalogRefresh(userId: string, serverName: string): Promise<void> | undefined {
+    return this.catalogRefreshes.get(`${userId}:${serverName}`)?.done;
+  }
+
   private runWithForceNewConnectionQueue<T>(key: string, operation: () => Promise<T>): Promise<T> {
     const previous = this.forceNewConnectionQueues.get(key) ?? Promise.resolve();
     const result = previous.then(operation, operation);
@@ -275,7 +359,7 @@ export abstract class UserConnectionManager {
     }
     throw new ConnectionCreationCancelledError(
       `[MCP][User: ${userId}][${serverName}] Connection creation was cancelled during teardown`,
-      guard.cancelledBy,
+      guard.cancelledBy === 'publication' ? 'mutation' : guard.cancelledBy,
     );
   }
 
@@ -285,14 +369,38 @@ export abstract class UserConnectionManager {
     serverName: string,
     capabilityProfile: MCPClientCapabilityProfile = STANDARD_MCP_CAPABILITY_PROFILE,
   ): ConnectionMutationFence {
+    return this.registerMutationFence(userId, serverName, capabilityProfile);
+  }
+
+  private registerMutationFence(
+    userId: string,
+    serverName: string,
+    capabilityProfile: MCPClientCapabilityProfile,
+    pending?: PendingConnection,
+    customUserVars?: PendingConnection['customUserVars'],
+  ): ConnectionMutationFence {
     const key = getUserConnectionKey(userId, serverName, capabilityProfile);
-    const guard: ConnectionCreationGuard = { cancelledBy: null };
+    const guard: ConnectionCreationGuard = {
+      joined: pending?.guard,
+      /** Late waiters may adopt a result, but must not retry from captured inputs either. */
+      cancelledBy: pending?.guard.retiredPublication ? 'publication' : null,
+    };
     this.registerConnectionCreation(key, guard);
     return {
-      assertCurrent: () => {
-        /** Lifecycle churn does not invalidate the captured config; a committed mutation does. */
+      assertCurrent: (result) => {
         if (guard.cancelledBy === 'lifecycle') {
           guard.cancelledBy = null;
+        }
+        if (
+          guard.cancelledBy === 'publication' &&
+          result &&
+          pending &&
+          this.userConnections
+            .get(userId)
+            ?.get(getMCPConnectionPoolKey(serverName, capabilityProfile)) === result &&
+          sameCustomUserVars(pending.customUserVars, customUserVars)
+        ) {
+          return;
         }
         this.assertCreationNotCancelled(guard, userId, serverName);
       },
@@ -300,16 +408,19 @@ export abstract class UserConnectionManager {
     };
   }
 
-  /** A mutation fence outranks a lifecycle one: the stale inputs stay stale either way. */
   private cancelConnectionCreations(
     key: string,
     reason: ConnectionTeardownReason,
     preserved?: ConnectionCreationGuard,
+    adopt = false,
   ): void {
+    if (adopt && preserved) {
+      preserved.retiredPublication = true;
+    }
     for (const guard of this.activeConnectionCreations.get(key) ?? []) {
-      if (guard !== preserved && guard.cancelledBy !== 'mutation') {
-        guard.cancelledBy = reason;
-      }
+      if (guard === preserved || guard.cancelledBy === 'mutation') continue;
+      if (reason === 'lifecycle' && guard.cancelledBy === 'publication') continue;
+      guard.cancelledBy = adopt && preserved && guard.joined === preserved ? 'publication' : reason;
     }
   }
 
@@ -513,7 +624,12 @@ export abstract class UserConnectionManager {
         ? getMCPRequestSignal(requestScopedConnections)
         : opts.signal;
       opts.signal?.throwIfAborted();
-      const requestConnectionKey = getUserConnectionKey(userId, serverName, capabilityProfile);
+      const baseConnectionKey = getUserConnectionKey(userId, serverName, capabilityProfile);
+      const requestConnectionKey = getMCPAgentConnectionKey(
+        baseConnectionKey,
+        config,
+        opts.requestBody,
+      );
       const existing = requestScopedConnections.connections.get(requestConnectionKey) as
         | MCPConnection
         | undefined;
@@ -574,7 +690,7 @@ export abstract class UserConnectionManager {
         logPrefix: `[MCP][User: ${userId}][${serverName}]`,
       });
       const creationGuard: ConnectionCreationGuard = { cancelledBy: null };
-      this.registerConnectionCreation(requestConnectionKey, creationGuard);
+      this.registerConnectionCreation(baseConnectionKey, creationGuard);
       const connectionPromise = this.createUserConnectionWithLifecycleRestarts(
         {
           ...opts,
@@ -608,7 +724,7 @@ export abstract class UserConnectionManager {
           return connection;
         })
         .finally(() => {
-          this.unregisterConnectionCreation(requestConnectionKey, creationGuard);
+          this.unregisterConnectionCreation(baseConnectionKey, creationGuard);
           if (requestScopedConnections.pending.get(requestConnectionKey) === connectionPromise)
             requestScopedConnections.pending.delete(requestConnectionKey);
         });
@@ -646,10 +762,12 @@ export abstract class UserConnectionManager {
           return this.getUserConnection(opts);
         }
         logger.debug(`[MCP][User: ${userId}] Joining in-flight connection attempt`);
-        const mutationFence = this.createConnectionMutationFence(
+        const mutationFence = this.registerMutationFence(
           userId,
           serverName,
           capabilityProfile,
+          pending,
+          opts.customUserVars,
         );
         try {
           await pending.oauth.add({
@@ -666,7 +784,7 @@ export abstract class UserConnectionManager {
           );
           const connection = await pending.promise;
           opts.signal?.throwIfAborted();
-          mutationFence?.assertCurrent();
+          mutationFence.assertCurrent(connection);
           if (pending.directBearerRecoveryState.attempted) {
             directBearerRecoveryState.attempted = true;
           }
@@ -675,8 +793,8 @@ export abstract class UserConnectionManager {
           return connection;
         } catch (error) {
           opts.signal?.throwIfAborted();
-          mutationFence?.assertCurrent();
-          if (!mutationFence || !pending.signal?.aborted || error !== pending.signal.reason) {
+          mutationFence.assertCurrent();
+          if (!pending.signal?.aborted || error !== pending.signal.reason) {
             throw error;
           }
           /** The stopped leader owns its aborted attempt, not this still-active request.
@@ -686,7 +804,7 @@ export abstract class UserConnectionManager {
             this.pendingConnections.delete(lockKey);
           }
         } finally {
-          mutationFence?.release();
+          mutationFence.release();
         }
       }
     }
@@ -723,6 +841,8 @@ export abstract class UserConnectionManager {
         oauth: pendingOAuth,
         directBearerRecoveryState,
         configGeneration,
+        guard: creationGuard,
+        customUserVars: opts.customUserVars,
         signal: opts.signal,
       });
     }
@@ -814,6 +934,7 @@ export abstract class UserConnectionManager {
     }
     if (clearCooldown) {
       MCPConnection.clearCooldown(serverName);
+      this.cycles.clear(userId, serverName);
     }
     const now = Date.now();
 
@@ -845,8 +966,10 @@ export abstract class UserConnectionManager {
       );
       await this.disconnectUserConnection(userId, serverName, {
         preservedCreation: creationGuard,
+        adoptPendingResult: true,
         capabilityProfile,
       });
+      this.assertCreationNotCancelled(creationGuard, userId, serverName);
       connection = undefined;
     }
 
@@ -972,6 +1095,7 @@ export abstract class UserConnectionManager {
         allowedDomains,
         allowedAddresses,
         ephemeralConnection,
+        cycles: this.cycles.for(userId, serverName),
         capabilityProfile,
         ...(capabilityProfile === MCP_APPS_CAPABILITY_PROFILE && {
           operationLimits: mcpApps.operationLimits,
@@ -1179,7 +1303,9 @@ export abstract class UserConnectionManager {
       signal?.throwIfAborted();
       return connection;
     } catch (error) {
-      logger.error(`[MCP][User: ${userId}] Failed to establish connection`);
+      logger[isAuthorizationRequired(error) ? 'warn' : 'error'](
+        `[MCP][User: ${userId}] Failed to establish connection`,
+      );
       // Ensure partial connection state is cleaned up if initialization fails
       connection?.removeAllListeners?.('toolsChanged');
       await connection?.dispose().catch(() => {
@@ -1358,7 +1484,7 @@ export abstract class UserConnectionManager {
   }): Promise<t.ParsedServerConfig> {
     if (
       config.requiresOAuth != null ||
-      (config.apiKey != null && config.oauth == null) ||
+      ((config.apiKey != null || config.obo != null) && config.oauth == null) ||
       !hasRuntimeUrlPlaceholders(config)
     ) {
       return config;
@@ -1568,7 +1694,12 @@ export abstract class UserConnectionManager {
   public async disconnectUserConnection(
     userId: string,
     serverName: string,
-    { preservedCreation, reason = 'mutation', capabilityProfile }: ConnectionTeardownOptions = {},
+    {
+      preservedCreation,
+      reason = 'mutation',
+      adoptPendingResult,
+      capabilityProfile,
+    }: ConnectionTeardownOptions = {},
   ): Promise<void> {
     if (capabilityProfile == null) {
       await Promise.all(
@@ -1576,6 +1707,7 @@ export abstract class UserConnectionManager {
           this.disconnectUserConnection(userId, serverName, {
             preservedCreation,
             reason,
+            adoptPendingResult,
             capabilityProfile: profile,
           }),
         ),
@@ -1584,7 +1716,12 @@ export abstract class UserConnectionManager {
     }
     const pendingKey = getUserConnectionKey(userId, serverName, capabilityProfile);
     const pending = this.pendingConnections.get(pendingKey);
-    this.cancelConnectionCreations(pendingKey, reason, preservedCreation);
+    const adopt =
+      adoptPendingResult === true &&
+      reason === 'mutation' &&
+      pending != null &&
+      pending.guard === preservedCreation;
+    this.cancelConnectionCreations(pendingKey, reason, preservedCreation, adopt);
     if (pending && preservedCreation == null) {
       this.pendingConnections.delete(pendingKey);
     }

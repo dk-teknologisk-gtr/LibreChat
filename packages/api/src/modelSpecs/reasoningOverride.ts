@@ -3,6 +3,7 @@ import {
   Providers,
   getModelReasoning,
   effectiveModelReasoning,
+  getReasoningParamDefinitions,
   hasExplicitReasoningEffort,
   ReasoningEffort,
   isReasoningOverrideSupported,
@@ -14,7 +15,15 @@ import {
   type TReasoningCapabilityMap,
 } from 'librechat-data-provider';
 import type { AgentContinuationAdmissionSource } from '~/agents/triggers/host';
+import type { BranchLinkRow, HistoryRequest } from '~/messages/history';
 import type { ReasoningCapabilityResult } from '~/types';
+import {
+  walkBranch,
+  requestHistoryOptions,
+  historyRevision,
+  prepareHistoryBranch,
+} from '~/messages/history';
+import { isTriggered } from '~/agents/chat/origin';
 
 /** Override keys whose level also turns thinking on. */
 const THINKING_LEVEL_KEYS: ReadonlySet<string> = new Set([
@@ -149,7 +158,10 @@ export async function resolveReasoningOverride({
     model: effectiveModel,
     isAgent,
     defaultParamsEndpoint: customParams?.defaultParamsEndpoint ?? defaultParamsEndpoint,
-    paramDefinitions: customParams?.paramDefinitions,
+    paramDefinitions: getReasoningParamDefinitions(
+      endpointsConfig?.[customEndpointKey],
+      effectiveModel,
+    ),
     reasoningFormat: customParams?.reasoningFormat,
     blockedReasoningKeys: new Set([...appliedModelSpecPrivateFields, ...enforcedModelSpecFields]),
     modelReasoning,
@@ -229,21 +241,27 @@ export type RequestReasoningOverrideInput = Omit<
   ReasoningOverrideInput,
   'reasoningOverride' | 'endpointOption' | 'reasoningOverrideBase' | 'reasoningCapabilities'
 > & {
+  /** Loads the effective provider's catalog entry when it differs from the parsed endpoint. */
+  loadEndpointConfig?: (endpoint: string) => Promise<TEndpointsConfig | undefined>;
   /** Loads per-model efforts; called only for a request that carries an override. */
   loadReasoningCapabilities?: (endpoint: string) => Promise<ReasoningCapabilityResult>;
   /** The raw request field; validated here, so the caller passes it unparsed. */
   reasoningOverride?: unknown;
-  /** Reads the level the branch a fresh turn extends last ran at, for a request that picks none. */
-  getBranchReasoningOverride?: (params: {
-    user: string;
-    conversationId: string;
-    parentMessageId: string;
-  }) => Promise<unknown>;
+  /**
+   * Reads the conversation's link rows, for a request that picks no level: the level the branch a
+   * fresh turn extends last ran at is found in them. Only a branch hint stays on the request.
+   */
+  getBranchLinks?: (
+    params: {
+      user: string;
+      conversationId: string;
+    },
+    options?: { enabled: boolean },
+  ) => Promise<readonly BranchLinkRow[]>;
 };
 
-type BranchReasoningRequest = {
+type BranchReasoningRequest = HistoryRequest & {
   resumeReplayed?: boolean;
-  user?: { id?: string };
   body: {
     conversationId?: unknown;
     parentMessageId?: unknown;
@@ -262,12 +280,12 @@ type BranchReasoningRequest = {
  */
 async function loadBranchReasoningOverride(
   req: BranchReasoningRequest,
-  getBranchReasoningOverride: RequestReasoningOverrideInput['getBranchReasoningOverride'],
+  getBranchLinks: RequestReasoningOverrideInput['getBranchLinks'],
 ): Promise<TReasoningOverride | undefined> {
   const { conversationId, parentMessageId, isEdited, editedContent, isRegenerate, isContinued } =
     req.body;
   if (
-    getBranchReasoningOverride == null ||
+    getBranchLinks == null ||
     req.resumeReplayed === true ||
     isEdited === true ||
     editedContent != null ||
@@ -282,12 +300,21 @@ async function loadBranchReasoningOverride(
   ) {
     return undefined;
   }
-  const stored = await getBranchReasoningOverride({
-    user: req.user.id,
-    conversationId,
-    parentMessageId,
-  });
-  const parsed = reasoningOverrideSchema.safeParse(stored);
+  const user = req.user.id;
+  const scope = { user, conversationId };
+  const options = requestHistoryOptions(req);
+  const revision = historyRevision(req, conversationId);
+  const rows = options ? await getBranchLinks(scope, options) : await getBranchLinks(scope);
+  const branch = walkBranch(rows, parentMessageId);
+  req.historyBranch = prepareHistoryBranch(
+    { ...scope, parentMessageId, revision },
+    branch,
+    rows.length,
+  );
+  const nearest = branch.find(
+    (row) => row.isCreatedByUser === true && row.reasoningOverride != null,
+  );
+  const parsed = reasoningOverrideSchema.safeParse(nearest?.reasoningOverride);
   return parsed.success ? parsed.data : undefined;
 }
 
@@ -305,11 +332,8 @@ async function loadBranchReasoningOverride(
  * queued, and rejecting it after the agent changed would dead-letter the turn.
  */
 export async function applyRequestReasoningOverride<T extends EndpointOption>(
-  req: {
+  req: BranchReasoningRequest & {
     reasoningOverrideBase?: ReasoningOverrideBase;
-    resumeReplayed?: boolean;
-    _isAgentTrigger?: boolean;
-    user?: { id?: string };
     body: BranchReasoningRequest['body'] & {
       endpointOption: T;
       reasoningOverride?: unknown;
@@ -319,7 +343,8 @@ export async function applyRequestReasoningOverride<T extends EndpointOption>(
   {
     reasoningOverride: raw,
     loadReasoningCapabilities,
-    getBranchReasoningOverride,
+    loadEndpointConfig,
+    getBranchLinks,
     ...input
   }: RequestReasoningOverrideInput,
 ): Promise<boolean> {
@@ -357,15 +382,14 @@ export async function applyRequestReasoningOverride<T extends EndpointOption>(
   };
   const replayed =
     req.resumeReplayed === true ||
-    (req._isAgentTrigger === true && req.body.agentContinuationAdmission != null);
+    (isTriggered(req) && req.body.agentContinuationAdmission != null);
   const request = parseReasoningOverrideRequest(raw);
   if (!request.ok) {
     return replayed ? stripReplayedOverride() : false;
   }
   const inherited = request.reasoningOverride == null;
   const reasoningOverride =
-    request.reasoningOverride ??
-    (await loadBranchReasoningOverride(req, getBranchReasoningOverride));
+    request.reasoningOverride ?? (await loadBranchReasoningOverride(req, getBranchLinks));
   if (reasoningOverride == null) {
     return true;
   }
@@ -377,6 +401,14 @@ export async function applyRequestReasoningOverride<T extends EndpointOption>(
     req.body.endpointOption.model_parameters?.thinking === false
   ) {
     return true;
+  }
+  if (loadEndpointConfig && input.isAgent) {
+    const option = req.body.endpointOption;
+    const agent = await option.agent;
+    const provider = agent?.provider ?? option.endpointType ?? input.endpointType ?? input.endpoint;
+    if (provider !== input.endpoint) {
+      input.endpointsConfig = await loadEndpointConfig(provider);
+    }
   }
   const resolution = await resolveReasoningOverride({
     ...input,

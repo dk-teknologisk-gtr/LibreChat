@@ -24,6 +24,7 @@ jest.mock('~/server/controllers/AuthController', () => ({
   resetPasswordController: (...args) => mockResetPasswordController(...args),
   resetPasswordRequestController: jest.fn((req, res) => res.status(204).end()),
   graphTokenController: jest.fn((req, res) => res.status(204).end()),
+  sharePointDownloadController: jest.fn((req, res) => res.status(204).end()),
 }));
 
 jest.mock('~/server/controllers/TwoFactorController', () => ({
@@ -39,6 +40,7 @@ jest.mock('~/server/controllers/auth/TwoFactorAuthController', () => ({
   confirm2FASetupWithTempToken: jest.fn((req, res) => res.status(204).end()),
   acknowledge2FASetup: jest.fn((req, res) => res.status(204).end()),
   finalize2FASetup: jest.fn((req, res) => res.status(204).end()),
+  cancel2FASetup: jest.fn((req, res) => res.status(204).end()),
 }));
 
 jest.mock('~/server/controllers/auth/PasskeyController', () => ({

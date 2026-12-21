@@ -3,11 +3,15 @@ import request from 'supertest';
 import type { AllMethods, IConversation } from '@librechat/data-schemas';
 import {
   CHILD_THREAD_READ_ONLY_ERROR,
+  createBackgroundChildAbortGuard,
   createSubagentThreadTurnGuard,
   isSubagentThreadWriteBlocked,
 } from './guard';
 import { createSubagentThreadId } from './subagentThreadIds';
 import { SubagentThreadTaskStore } from './subagentThreads';
+import { readChatTurnState } from '~/agents/chat/state';
+import { readEventBinding } from '~/agents/chat/origin';
+import { setTurn } from '~/agents/chat/turn.helper';
 
 function childConversation(): IConversation {
   return {
@@ -60,8 +64,7 @@ function createApp(
   app.use(express.json());
   app.use((req, _res, next) => {
     req.user = { id: 'user-1', tenantId: 'tenant-1' };
-    (req as typeof req & { _isAgentTrigger?: boolean })._isAgentTrigger =
-      req.get('x-test-trigger') === '1';
+    setTurn(req, { triggered: req.get('x-test-trigger') === '1' });
     if (preResolved) {
       (req as typeof req & { resolvedConversation?: IConversation | null }).resolvedConversation =
         preResolved.conversation;
@@ -79,15 +82,9 @@ function createApp(
       ok: true,
       resolvedConversationId: (req as typeof req & { resolvedConversation?: IConversation | null })
         .resolvedConversation?.conversationId,
-      parentConversationId: (
-        req as typeof req & { _agentEventBindingParentConversationId?: string }
-      )._agentEventBindingParentConversationId,
-      bindingId: (req as typeof req & { _agentEventBindingId?: string })._agentEventBindingId,
-      retention: (
-        req as typeof req & {
-          _agentEventBindingRetention?: { isTemporary?: boolean; expiredAt?: Date };
-        }
-      )._agentEventBindingRetention,
+      parentConversationId: readEventBinding(req)?.parentConversationId,
+      bindingId: readEventBinding(req)?.bindingId,
+      retention: readChatTurnState(req).retention,
     });
   };
   app.post('/chat', guard, handler);
@@ -149,6 +146,34 @@ describe('subagent child-thread write policy', () => {
     expect(child.body).toEqual({ error: CHILD_THREAD_READ_ONLY_ERROR });
     expect(absent.status).toBe(200);
     expect(getConvo).not.toHaveBeenCalled();
+  });
+
+  it.each(['/chat', '/resume'])(
+    'rejects a retired target on %s without another read',
+    async (route) => {
+      const getConvo = jest.fn();
+      const app = createApp(getConvo, makeStore(), undefined, undefined, {
+        conversation: { conversationId: 'retired', endpoint: 'azureAssistants' } as IConversation,
+      });
+      const response = await request(app)
+        .post(route)
+        .send({ conversationId: 'retired', endpoint: 'openAI' });
+      expect(response.status).toBe(409);
+      expect(response.body.code).toBe('CONVERSATION_ENDPOINT_RETIRED');
+      expect(getConvo).not.toHaveBeenCalled();
+    },
+  );
+
+  it('checks an overridden destination before starting a new chat', async () => {
+    const getConvo = jest
+      .fn()
+      .mockResolvedValue({ conversationId: 'retired', endpoint: 'assistants' });
+    const response = await request(createApp(getConvo, makeStore()))
+      .post('/chat')
+      .send({ conversationId: 'new', endpoint: 'openAI', overrideConvoId: 'retired' });
+    expect(response.status).toBe(409);
+    expect(response.body.code).toBe('CONVERSATION_ENDPOINT_RETIRED');
+    expect(getConvo).toHaveBeenCalledTimes(1);
   });
 
   it('rejects every model-bound human turn against a durable child conversation', async () => {
@@ -303,6 +328,51 @@ describe('subagent child-thread write policy', () => {
     expect(human.status).toBe(409);
   });
 
+  it.each([
+    ['is of another tenant', 'tenant-2'],
+    ['has no tenant', undefined],
+  ])('rejects a binding that %s while the signed-in user has one', async (_label, tenantId) => {
+    const bindingId = `evtbind_${'d'.repeat(48)}`;
+    const child = {
+      ...childConversation(),
+      ...(tenantId && { tenantId }),
+      agentEventBinding: { bindingId, sourceKeyId: 'source-key', actorId: 'player' },
+    } as unknown as IConversation;
+    const getEventBinding = jest.fn(async () => ({
+      conversationId: child.conversationId,
+      agentId: child.agent_id,
+      ...(tenantId && { tenantId }),
+      binding: child.agentEventBinding,
+      lineage: child.subagentThread!,
+    }));
+    /** The parent is the user's own, so only the binding's tenant can refuse the turn. */
+    const getConvo = jest.fn(async (_user, conversationId) =>
+      conversationId === 'parent-conversation'
+        ? ({ conversationId, agent_id: 'parent-agent', tenantId: 'tenant-1' } as IConversation)
+        : child,
+    );
+    const testApp = createApp(
+      getConvo,
+      makeStore(),
+      getEventBinding as AllMethods['getAgentEventBinding'],
+      async () => true,
+    );
+
+    const trigger = await request(testApp)
+      .post('/chat')
+      .set('x-test-trigger', '1')
+      .set('x-lc-agent-event-binding', bindingId)
+      .set('x-lc-agent-event-source-key', 'source-key')
+      .send({ conversationId: 'child-conversation' });
+    const human = await request(testApp)
+      .post('/resume')
+      .send({ conversationId: 'child-conversation', actionId: 'action-1' });
+
+    expect(getEventBinding).toHaveBeenCalled();
+    expect(trigger.status).toBe(409);
+    expect(human.status).toBe(409);
+  });
+
   it('rejects a provisional child before its conversation becomes durable', async () => {
     const store = makeStore();
     jest.spyOn(store, 'isThreadActiveForOwner').mockReturnValue(true);
@@ -333,7 +403,7 @@ describe('subagent child-thread write policy', () => {
 
     expect(response.status).toBe(409);
     expect(response.body).toEqual({ error: CHILD_THREAD_READ_ONLY_ERROR });
-    expect(getConvo).toHaveBeenCalledWith('user-1', reservedThreadId);
+    expect(getConvo).toHaveBeenCalledWith('user-1', reservedThreadId, { omitMessages: true });
   });
 
   it('keeps the shared policy owner-scoped and treats child lineage as immutable', async () => {
@@ -351,6 +421,105 @@ describe('subagent child-thread write policy', () => {
       ),
     ).resolves.toBe(true);
 
-    expect(getConvo).toHaveBeenCalledWith('owner', 'child-conversation');
+    expect(getConvo).toHaveBeenCalledWith('owner', 'child-conversation', { omitMessages: true });
+  });
+});
+
+describe('background child abort guard', () => {
+  const childJob = { metadata: { userId: 'owner', subagentTaskId: 'task-1' } };
+
+  function abortApp(
+    getJob: (streamId: string) => Promise<unknown>,
+    user: { id?: string; tenantId?: string } = { id: 'owner' },
+  ) {
+    const app = express();
+    app.use(express.json());
+    app.use((req, _res, next) => {
+      (req as express.Request & { user?: typeof user }).user = user;
+      next();
+    });
+    app.post(
+      '/abort',
+      createBackgroundChildAbortGuard({
+        getJob: getJob as Parameters<typeof createBackgroundChildAbortGuard>[0]['getJob'],
+      }),
+      (_req, res) => {
+        res.status(200).json({ reached: 'route' });
+      },
+    );
+    return app;
+  }
+
+  it("answers 409 for the owner's background child job without reaching the route", async () => {
+    const getJob = jest.fn(async () => childJob);
+
+    const response = await request(abortApp(getJob)).post('/abort').send({ streamId: 'thread-1' });
+
+    expect(response.status).toBe(409);
+    expect(response.body).toEqual({
+      code: 'CHILD_THREAD_READ_ONLY',
+      error: CHILD_THREAD_READ_ONLY_ERROR,
+    });
+    expect(getJob).toHaveBeenCalledWith('thread-1');
+  });
+
+  it.each([
+    ['conversationId', { conversationId: 'thread-1' }],
+    ['abortKey', { abortKey: 'thread-1:suffix' }],
+    ['the first concrete id after a placeholder', { streamId: 'new', conversationId: 'thread-1' }],
+  ])('reads the target from %s', async (_name, body) => {
+    const getJob = jest.fn(async () => childJob);
+
+    const response = await request(abortApp(getJob)).post('/abort').send(body);
+
+    expect(response.status).toBe(409);
+    expect(getJob).toHaveBeenCalledWith('thread-1');
+  });
+
+  it.each([
+    ['an ordinary chat job', { metadata: { userId: 'owner' } }],
+    ["another user's child job", { metadata: { userId: 'someone-else', subagentTaskId: 't' } }],
+    [
+      "another tenant's child job",
+      { metadata: { userId: 'owner', tenantId: 'tenant-b', subagentTaskId: 't' } },
+    ],
+    ['a job with no owner', { metadata: { subagentTaskId: 't' } }],
+    ['no job', undefined],
+  ])('falls through to the route for %s', async (_name, job) => {
+    const response = await request(abortApp(async () => job, { id: 'owner', tenantId: 'tenant-a' }))
+      .post('/abort')
+      .send({ streamId: 'thread-1' });
+
+    expect(response.body).toEqual({ reached: 'route' });
+  });
+
+  it('falls through without reading a job for a placeholder, a missing id or no user', async () => {
+    const getJob = jest.fn(async () => childJob);
+
+    for (const body of [{ streamId: 'new' }, {}, { streamId: 42 }, { streamId: 'x'.repeat(513) }]) {
+      const response = await request(abortApp(getJob)).post('/abort').send(body);
+      expect(response.body).toEqual({ reached: 'route' });
+    }
+    const anonymous = await request(abortApp(getJob, {})).post('/abort').send({ streamId: 't' });
+    expect(anonymous.body).toEqual({ reached: 'route' });
+    expect(getJob).not.toHaveBeenCalled();
+  });
+
+  it('fails closed, without reaching the route, when the job lookup fails', async () => {
+    const consoleError = jest.spyOn(console, 'error').mockImplementation();
+    try {
+      const response = await request(
+        abortApp(async () => {
+          throw new Error('store down');
+        }),
+      )
+        .post('/abort')
+        .send({ streamId: 'thread-1' });
+
+      expect(response.status).toBe(500);
+      expect(response.body).not.toEqual({ reached: 'route' });
+    } finally {
+      consoleError.mockRestore();
+    }
   });
 });

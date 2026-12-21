@@ -8,6 +8,7 @@ import { useLocalize } from '~/hooks';
 
 const permissions: PermissionConfig[] = [
   { permission: Permissions.USE, labelKey: 'com_ui_marketplace_allow_use' },
+  { permission: Permissions.PUBLISH, labelKey: 'com_ui_marketplace_allow_publish' },
 ];
 
 const MarketplaceAdminSettings = () => {
@@ -44,7 +45,6 @@ const MarketplaceAdminSettings = () => {
       menuId="marketplace-role-dropdown"
       mutation={mutation}
       trigger={trigger}
-      showAdminWarning={false}
     />
   );
 };

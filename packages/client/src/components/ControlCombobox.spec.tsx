@@ -406,6 +406,37 @@ describe('ControlCombobox portal placement', () => {
 });
 
 describe('ControlCombobox search actions', () => {
+  it('keeps string-label search and selection with custom two-line options', async () => {
+    const onSelect = jest.fn();
+    render(
+      <ControlCombobox
+        selectedValue=""
+        items={[
+          { value: 'a', label: 'Assistant Engineering A123' },
+          { value: 'b', label: 'Support Finance A456' },
+        ]}
+        renderOption={({ value }) => (
+          <span>
+            <span>{value === 'a' ? 'Assistant' : 'Support'}</span>
+            <small>{value === 'a' ? 'Engineering' : 'Finance'}</small>
+          </span>
+        )}
+        optionHeight={52}
+        setValue={onSelect}
+        ariaLabel="Test combobox"
+        searchPlaceholder="Search bots"
+        isCollapsed={false}
+      />,
+    );
+    openPopover();
+    fireEvent.change(screen.getByPlaceholderText('Search bots'), { target: { value: 'A456' } });
+    const option = await screen.findByRole('option', { name: /Support/ });
+    expect(screen.queryByRole('option', { name: /Assistant/ })).not.toBeInTheDocument();
+    expect(option).toHaveStyle({ height: '52px' });
+    fireEvent.click(option);
+    expect(onSelect).toHaveBeenCalledWith('b');
+  });
+
   it('renders an actionable filter beside search without selecting an option', () => {
     const onFilter = jest.fn();
     const onSelect = jest.fn();
@@ -427,5 +458,67 @@ describe('ControlCombobox search actions', () => {
       'aria-expanded',
       'true',
     );
+  });
+});
+
+describe('ControlCombobox search input accessible label', () => {
+  it('associates an explicit label with the search input that persists when a value is entered', () => {
+    render(
+      <ControlCombobox
+        selectedValue="a"
+        displayValue="Option A"
+        items={items}
+        setValue={() => undefined}
+        ariaLabel="Agent"
+        searchPlaceholder="Search agents by name"
+        isCollapsed={false}
+      />,
+    );
+    expect(screen.queryByLabelText('Search agents by name')).not.toBeInTheDocument();
+    openPopover();
+
+    const search = screen.getByLabelText('Search agents by name');
+    expect(search).toBe(screen.getByRole('combobox', { name: 'Search agents by name' }));
+    expect(search).toHaveAttribute('placeholder', 'Search agents by name');
+
+    fireEvent.change(search, { target: { value: 'Option B' } });
+    expect(search).toHaveValue('Option B');
+    expect(screen.getByRole('combobox', { name: 'Search agents by name' })).toBe(search);
+
+    fireEvent.click(screen.getByRole('option', { name: 'Option B' }));
+    expect(screen.queryByLabelText('Search agents by name')).not.toBeInTheDocument();
+  });
+
+  it('uses searchAriaLabel when provided and falls back to the localized search label when omitted', () => {
+    const { rerender } = render(
+      <ControlCombobox
+        selectedValue="a"
+        displayValue="Option A"
+        items={items}
+        setValue={() => undefined}
+        ariaLabel="Version"
+        isCollapsed={false}
+      />,
+    );
+    openPopover();
+
+    const fallbackSearch = screen.getByLabelText('com_ui_search');
+    expect(fallbackSearch).toBe(screen.getByRole('combobox', { name: 'com_ui_search' }));
+
+    rerender(
+      <ControlCombobox
+        selectedValue="a"
+        displayValue="Option A"
+        items={items}
+        setValue={() => undefined}
+        ariaLabel="Category"
+        searchPlaceholder="Search categories..."
+        searchAriaLabel="Filter agent categories"
+        isCollapsed={false}
+      />,
+    );
+
+    const customSearch = screen.getByLabelText('Filter agent categories');
+    expect(customSearch).toHaveAttribute('placeholder', 'Search categories...');
   });
 });

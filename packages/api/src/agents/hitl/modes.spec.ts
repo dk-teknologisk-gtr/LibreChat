@@ -282,12 +282,105 @@ test('templated connection authorities never reuse remembered approval', () => {
       customUserVars: { MCP_URL: { title: 'URL', description: 'Target server' } },
     }),
   ).toBeUndefined();
-  expect(
-    buildMCPToolApprovalBinding('db', {
-      ...base,
-      headers: { Authorization: 'Bearer ${MCP_TOKEN}' },
-    }),
-  ).toBeUndefined();
+});
+
+describe('deployment env references in connection authorities', () => {
+  const base = {
+    type: 'streamable-http' as const,
+    url: 'https://mcp.example.test/mcp',
+    source: 'yaml' as const,
+  };
+  const withEnv = { ...base, headers: { Authorization: 'Bearer ${MCP_TOKEN}' } };
+  const env = { MCP_TOKEN: 'first-secret' };
+
+  test('resolved env references produce a binding pinned to their values', () => {
+    const first = buildMCPToolApprovalBinding('db', withEnv, env);
+    expect(first).toEqual(expect.any(String));
+    expect(buildMCPToolApprovalBinding('db', withEnv, { ...env })).toBe(first);
+    expect(buildMCPToolApprovalBinding('db', withEnv, { MCP_TOKEN: 'rotated' })).not.toBe(first);
+  });
+
+  test('configs without env references keep the existing digest', () => {
+    expect(buildMCPToolApprovalBinding('db', base, env)).toBe(
+      buildMCPToolApprovalBinding('db', base, {}),
+    );
+  });
+
+  test('unset, empty or sensitive env references cannot be remembered', () => {
+    expect(buildMCPToolApprovalBinding('db', withEnv, {})).toBeUndefined();
+    expect(buildMCPToolApprovalBinding('db', withEnv, { MCP_TOKEN: '' })).toBeUndefined();
+    expect(
+      buildMCPToolApprovalBinding(
+        'db',
+        { ...base, headers: { Authorization: 'Bearer ${JWT_SECRET}' } },
+        { JWT_SECRET: 'server-secret' },
+      ),
+    ).toBeUndefined();
+  });
+
+  test('an env value carrying a user placeholder cannot be remembered', () => {
+    expect(
+      buildMCPToolApprovalBinding(
+        'db',
+        {
+          ...base,
+          headers: { Authorization: '${MCP_AUTH}' },
+          customUserVars: { API_KEY: { title: 'Key', description: 'Per-user key' } },
+        },
+        { MCP_AUTH: 'Bearer {{API_KEY}}' },
+      ),
+    ).toBeUndefined();
+  });
+
+  test('a user placeholder split between the template and an env value cannot be remembered', () => {
+    expect(
+      buildMCPToolApprovalBinding(
+        'db',
+        {
+          ...base,
+          headers: { Authorization: 'Bearer ${AUTH_PREFIX}API_KEY}}' },
+          customUserVars: { API_KEY: { title: 'Key', description: 'Per-user key' } },
+        },
+        { AUTH_PREFIX: '{{' },
+      ),
+    ).toBeUndefined();
+  });
+
+  test('servers whose env references stay literal at connection time are not resolved', () => {
+    expect(
+      buildMCPToolApprovalBinding('db', { ...withEnv, source: 'plugin' }, env),
+    ).toBeUndefined();
+    expect(
+      buildMCPToolApprovalBinding('db', { ...withEnv, dbId: 'stored-server' }, env),
+    ).toBeUndefined();
+  });
+
+  test('user placeholders stay unrememberable even alongside resolved env', () => {
+    expect(
+      buildMCPToolApprovalBinding(
+        'db',
+        {
+          ...withEnv,
+          url: '{{MCP_URL}}',
+          customUserVars: { MCP_URL: { title: 'URL', description: 'Target server' } },
+        },
+        env,
+      ),
+    ).toBeUndefined();
+  });
+
+  test('the binding defaults to the process environment the connection expands', () => {
+    const previous = process.env.MCP_TOKEN;
+    process.env.MCP_TOKEN = env.MCP_TOKEN;
+    try {
+      expect(buildMCPToolApprovalBinding('db', withEnv)).toBe(
+        buildMCPToolApprovalBinding('db', withEnv, env),
+      );
+    } finally {
+      if (previous === undefined) delete process.env.MCP_TOKEN;
+      else process.env.MCP_TOKEN = previous;
+    }
+  });
 });
 
 test('collision-preserved tool keys remain distinct and resettable', () => {
@@ -855,6 +948,40 @@ test('an old detached call retains its pinned OAuth epoch while a newer call is 
   );
   session.finishDispatch?.(old);
   await expect(session.validateTransport!('db', 'account-b', newer, true)).resolves.toBeUndefined();
+});
+
+test('a retry cannot use a remembered approval revoked during OAuth recovery', async () => {
+  const source = agent('always');
+  const storage = store();
+  let approved = true;
+  let revocation = 'original';
+  jest.spyOn(storage, 'getToolApprovalGrants').mockImplementation(async (_scope, grants) =>
+    grants.map((grant) => ({
+      binding: grant.binding,
+      approved,
+      oauthEpoch: 'same-account',
+      revocation,
+    })),
+  );
+  const session = createAgentToolApprovalSession({ agents: [source], scope, storage });
+  const invocation = { agentId: source.id, toolCallId: 'call-a' };
+  await session.hook(input(), new AbortController().signal);
+  await session.validateExecution(source.toolDefinitions![0], invocation);
+  await expect(
+    session.validateTransport!('db', 'same-account', invocation, true),
+  ).resolves.toBeUndefined();
+
+  approved = false;
+  revocation = 'after-reset';
+  await expect(session.validateTransport!('db', 'same-account', invocation, true)).rejects.toThrow(
+    'revoked before transport retry',
+  );
+
+  // A new approval authorizes a new invocation, not the one admitted under the older grant.
+  approved = true;
+  await expect(session.validateTransport!('db', 'same-account', invocation, true)).rejects.toThrow(
+    'revoked before transport retry',
+  );
 });
 
 test('registry reinspection metadata does not change learned tool authority', () => {

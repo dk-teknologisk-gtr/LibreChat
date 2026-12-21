@@ -52,7 +52,6 @@ const verifyWebSearchAuth = async (req, res) => {
       userId,
       loadAuthValues,
       webSearchConfig,
-      throwError: false,
     });
 
     return res.status(200).json({
@@ -213,6 +212,7 @@ const callTool = async (req, res) => {
       try {
         const result = await processCodeOutput({
           req,
+          getExpiry: () => getRetentionExpiry(req),
           id,
           name,
           messageId,

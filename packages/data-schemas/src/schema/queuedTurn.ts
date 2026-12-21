@@ -1,5 +1,9 @@
 import { Schema } from 'mongoose';
-import { Constants, CODE_APPROVAL_MODES } from 'librechat-data-provider';
+import {
+  Constants,
+  CODE_APPROVAL_MODES,
+  MAX_FILE_TEXT_PREVIEW_LENGTH,
+} from 'librechat-data-provider';
 import type { IAgentQueuedTurnDocument } from '~/types/queuedTurn';
 
 const fileRefSchema = new Schema(
@@ -8,6 +12,7 @@ const fileRefSchema = new Schema(
     type: { type: String, maxlength: 256 },
     filepath: { type: String, maxlength: 2048 },
     filename: { type: String, maxlength: 1024 },
+    textPreview: { type: String, maxlength: MAX_FILE_TEXT_PREVIEW_LENGTH },
     llmDeliveryPath: { type: String, enum: ['provider', 'text', 'none'] },
     height: { type: Number, min: 0 },
     width: { type: Number, min: 0 },
@@ -48,10 +53,34 @@ const terminalReceiptSchema = new Schema(
     admissionMode: { type: String, enum: ['warm', 'ordinary'] },
     generationId: { type: String, maxlength: 256 },
     generationCreatedAt: { type: Number, min: 0 },
+    userMessageId: String,
+    responseMessageId: String,
     effectivePredecessorCreatedAt: { type: Number, min: 0 },
     lineagePredecessorId: { type: String, maxlength: 128 },
     rootPredecessor: { type: Boolean, enum: [true] },
     failure: { type: failureSchema },
+  },
+  { _id: false },
+);
+
+const steerSourceSchema = new Schema(
+  {
+    steerId: { type: String, required: true, maxlength: 128 },
+    clientSteerId: { type: String, required: true, maxlength: 128 },
+    generationCreatedAt: { type: Number, required: true, min: 0 },
+    handoffAt: { type: Date },
+  },
+  { _id: false },
+);
+
+const ephemeralRunSchema = new Schema(
+  {
+    endpoint: { type: String, required: true, maxlength: 256 },
+    endpointType: { type: String, maxlength: 256 },
+    spec: { type: String, maxlength: 256 },
+    settings: { type: Schema.Types.Mixed },
+    ephemeralAgent: { type: Schema.Types.Mixed },
+    tools: { type: [{ type: String, maxlength: 256 }], default: undefined },
   },
   { _id: false },
 );
@@ -92,6 +121,17 @@ const queuedTurnSchema: Schema<IAgentQueuedTurnDocument> = new Schema(
     manualSkills: { type: [String], default: undefined },
     codeApprovalMode: { type: String, enum: [...CODE_APPROVAL_MODES] },
     reasoningOverride: { type: reasoningOverrideSchema },
+    sessionTarget: {
+      type: new Schema(
+        {
+          document: { type: String, required: true },
+          revision: { type: String, default: null },
+          ceiling: { type: Number, min: 1, max: Number.MAX_SAFE_INTEGER },
+        },
+        { _id: false },
+      ),
+      default: undefined,
+    },
     expectedPredecessorCreatedAt: { type: Number, min: 0 },
     attempts: { type: Number, required: true, default: 0, min: 0 },
     availableAt: { type: Date, required: true },
@@ -103,6 +143,8 @@ const queuedTurnSchema: Schema<IAgentQueuedTurnDocument> = new Schema(
       default: 'pending',
     },
     scheduledAt: { type: Date },
+    steerSource: { type: steerSourceSchema },
+    ephemeralRun: { type: ephemeralRunSchema },
     claimId: { type: String, maxlength: 128 },
     claimBy: { type: String, maxlength: 256 },
     claimUntil: { type: Date },

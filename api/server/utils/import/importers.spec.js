@@ -772,12 +772,12 @@ describe('importChatGptConvo', () => {
     expect(savedMessages.map((m) => m.text).sort()).toEqual(['Hello', 'Hi there!'].sort());
   });
 
-  it('should set createdAt from ChatGPT create_time', async () => {
+  it('preserves ChatGPT creation and update times independently', async () => {
     const testData = [
       {
         title: 'Timestamp Test',
         create_time: 1000,
-        update_time: 2000,
+        update_time: 2500.125,
         mapping: {
           'root-node': {
             id: 'root-node',
@@ -825,7 +825,10 @@ describe('importChatGptConvo', () => {
     const userMsg = savedMessages.find((msg) => msg.text === 'Test message');
     const assistantMsg = savedMessages.find((msg) => msg.text === 'Response');
 
-    // Verify createdAt is set from create_time (converted from Unix timestamp)
+    expect(importBatchBuilder.conversations[0]).toMatchObject({
+      createdAt: new Date(1000 * 1000),
+      updatedAt: new Date(2500.125 * 1000),
+    });
     expect(userMsg.createdAt).toEqual(new Date(1000 * 1000));
     expect(assistantMsg.createdAt).toEqual(new Date(2000 * 1000));
   });
@@ -1034,6 +1037,7 @@ describe('importLibreChatConvo', () => {
       langfuseSampled: true,
       langfuseDestinationIds: ['forged-destination'],
       langfuseRunId: 'someone-elses-run',
+      trigger: { event: { type: 'subagent.completion', occurredAt: '2026-11-20T10:00:00.000Z' } },
       contextMeta: {
         calibrationRatio: 1,
         encoding: 'claude',
@@ -1052,6 +1056,7 @@ describe('importLibreChatConvo', () => {
     await importer(jsonData, 'user-123', () => importBatchBuilder);
 
     expect(importBatchBuilder.messages[0]).not.toHaveProperty('contextMeta');
+    expect(importBatchBuilder.messages[0]).not.toHaveProperty('trigger');
     expect(importBatchBuilder.messages[0].langfuseSampled).toBe(false);
     expect(importBatchBuilder.messages[0]).not.toHaveProperty('langfuseDestinationIds');
     expect(importBatchBuilder.messages[0]).not.toHaveProperty('langfuseRunId');
@@ -1300,7 +1305,7 @@ describe('importLibreChatConvo', () => {
       conversationId: importBatchBuilder.conversationId,
       title: originalConvo.title || 'Imported Chat',
       createdAt: createdAt,
-      updatedAt: createdAt,
+      updatedAt: new Date('2024-05-28T18:14:08.403Z'),
       overrideTimestamp: true,
       endpoint: importBatchBuilder.endpoint,
       model: originalConvo.model || openAISettings.model.default,

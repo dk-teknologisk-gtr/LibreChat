@@ -12,12 +12,22 @@ const { ResourceType } = require('librechat-data-provider');
  */
 const HANDLED_RESOURCE_TYPES = {
   [ResourceType.AGENT]: 'deleteUserAgents',
+  // Installations are organization-owned; the existing principal cleanup removes bot grants.
+  [ResourceType.SLACK_BOT]: 'deleteAclEntries',
   [ResourceType.CODE_ENVIRONMENT]: 'deleteUserCodeEnvironments',
   [ResourceType.REMOTE_AGENT]: 'deleteUserAgents',
   [ResourceType.PROMPTGROUP]: 'deleteUserPrompts',
   [ResourceType.MCPSERVER]: 'deleteUserMCPServers',
   [ResourceType.SKILL]: 'deleteUserSkills',
+  [ResourceType.ARTIFACT]: 'deleteUserArtifacts',
+  [ResourceType.PROJECT]: 'deleteUserChatProjects',
   [ResourceType.SHARED_LINK]: 'deleteAllSharedLinksWithCleanup',
+  // A connection made with the user's own token goes with the account, shared or not. The others
+  // are tenant credentials, so deleting a user keeps them: the principal cleanup removes that
+  // user's grants, and a connection left without an owner stays usable by its other shares and
+  // managed by holders of manage:events.
+  [ResourceType.EVENT_CONNECTION]: 'withdrawTokenConnections',
+  [ResourceType.LISTING]: 'eraseOwnerListings',
 };
 
 /**

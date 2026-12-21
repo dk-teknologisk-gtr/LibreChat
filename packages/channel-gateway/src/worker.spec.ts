@@ -1,0 +1,1959 @@
+import { createHash } from 'node:crypto';
+import { setTimeout as delay } from 'node:timers/promises';
+import { DEFAULT_CHANNEL_GATEWAY_POLICY } from 'librechat-data-provider';
+import type {
+  ChannelDeliveryPlan,
+  ChannelDeliveryReceipt,
+  ChannelRunActivity,
+  ChannelRunView,
+} from 'librechat-data-provider';
+import type { ChannelBundle, Lease, Logger, ResponseGrant, ResponsePreparation } from './types';
+import { ChannelWorker, liveStatusText, progressText } from './worker';
+import { ChannelClient } from './client';
+import { makeSlackPlan } from './render';
+import { loadConfig } from './config';
+import { SlackClient } from './slack';
+import { Previews } from './preview';
+
+const json = (body: object, status = 200) =>
+  new Response(JSON.stringify(body), {
+    status,
+    headers: { 'Content-Type': 'application/json' },
+  });
+const slackOK = (body: object = {}) => json({ ok: true, ...body });
+
+interface MutationBody {
+  owner?: string;
+  fence?: Lease['fence'];
+  responseId?: string;
+  revision?: number;
+  rendererVersion?: string;
+  text?: string;
+  plan?: ChannelDeliveryPlan;
+  operationId?: string;
+  attempts?: number;
+  upload?: ChannelDeliveryReceipt['upload'];
+  receipt?: ChannelDeliveryReceipt;
+}
+
+function fixture() {
+  const config = loadConfig({
+    CHANNEL_SERVICE_TOKEN: 'service-token',
+    CHANNEL_ID: 'channel-1',
+    CHANNEL_TENANT_ID: 'tenant-1',
+    LIBRECHAT_INTERNAL_URL: 'http://backend.example',
+    SLACK_API_BASE_URL: 'http://127.0.0.1:8080/api/',
+    API_CALL_TIMEOUT_MS: '2000',
+    AGENT_INVOKE_TIMEOUT_MS: '2000',
+  });
+  const bundle: ChannelBundle = {
+    delivery: { maxDeliveryParts: 100 },
+    gateway: { version: 1, ...DEFAULT_CHANNEL_GATEWAY_POLICY, transport: 'socket_mode' },
+    channel: {
+      channelId: config.CHANNEL_ID,
+      tenantId: config.CHANNEL_TENANT_ID,
+      agentId: 'agent-1',
+      createdBy: 'user-1',
+      credentialMode: 'per_user',
+      type: 'slack',
+      status: 'active',
+      revision: 'revision-1',
+      slack: { teamId: 'T1', appId: 'A1', botUserId: 'BOT1' },
+    },
+    credentials: { botToken: 'bot-token' },
+    agent: { id: 'agent-1', name: 'Test' },
+  };
+  const state: ChannelRunView = {
+    runId: 'run-1',
+    channelId: config.CHANNEL_ID,
+    revision: 'revision-1',
+    state: 'executing',
+    sequence: 1,
+    cancellationRequested: false,
+    receipts: [],
+    admission: {
+      actor: { teamId: 'T1', appId: 'A1', externalUserId: 'U1' },
+      eventId: 'event-1',
+      externalChannelId: 'C1',
+      externalThreadKey: 'C1:123.456',
+      externalMessageKey: 'C1:123.457',
+      input: 'hello',
+    },
+  };
+  const grant: ResponseGrant = {
+    apiKey: 'sk-bound-test',
+    requestKey: 'channel:run-1',
+    responseId: 'resp_test',
+    request: {
+      model: bundle.agent.id,
+      input: state.admission.input,
+      background: true,
+      store: true,
+    },
+  };
+  const lease: Lease = {
+    run: state,
+    fence: { runId: state.runId, owner: 'worker-1', epoch: 1 },
+    leaseExpiresAt: Date.now() + 60_000,
+  };
+  const requests: {
+    path: string;
+    body: MutationBody;
+    authorization: string | null;
+    key: string | null;
+  }[] = [];
+  const slackRequests: { method: string; body: URLSearchParams }[] = [];
+  const artifactBytes = Buffer.from('test artifact');
+  const controller = new AbortController();
+  let claimCount = 0;
+  const log: Logger = { info: jest.fn(), warn: jest.fn(), error: jest.fn() };
+  const hooks: {
+    advance?: () => void;
+    renew?: () => Promise<Response>;
+    response?: () => Promise<Response>;
+    slack?: (
+      method: string,
+      body: URLSearchParams,
+      signal?: AbortSignal | null,
+    ) => Promise<Response>;
+    prepare?: () => ResponsePreparation;
+    checkpoint?: () => Promise<Response>;
+    begin?: (body: MutationBody) => Response | undefined;
+    commit?: () => Response | undefined;
+  } = {};
+  const snapshot = () => structuredClone(state);
+  const backend = jest.fn<ReturnType<typeof fetch>, Parameters<typeof fetch>>(
+    async (input, init) => {
+      const path = new URL(String(input)).pathname;
+      const body: MutationBody = init?.body ? JSON.parse(String(init.body)) : {};
+      const headers = new Headers(init?.headers);
+      requests.push({
+        path,
+        body,
+        authorization: headers.get('authorization'),
+        key: headers.get('idempotency-key'),
+      });
+      if (path.includes('/service/slack/')) return json(bundle);
+      if (path.includes('/api/agents/v1/responses')) {
+        if (hooks.response) return hooks.response();
+        return json({
+          id: grant.responseId ?? 'resp_test',
+          object: 'response',
+          model: bundle.agent.id,
+          background: true,
+          store: true,
+          status: 'completed',
+        });
+      }
+      if (path.endsWith('/claim')) {
+        if (claimCount++) return new Response(null, { status: 204 });
+        lease.fence.owner = body.owner ?? '';
+        return json({ ...lease, run: snapshot() });
+      }
+      if (path.endsWith('/renew')) {
+        if (hooks.renew) return hooks.renew();
+        return json({ fence: lease.fence, leaseExpiresAt: Date.now() + 90 });
+      }
+      if (path.endsWith('/yield')) {
+        controller.abort();
+        return new Response(null, { status: 204 });
+      }
+      if (path.endsWith('/response/prepare')) return json(hooks.prepare?.() ?? grant);
+      if (path.endsWith('/response/bind')) grant.responseId = body.responseId;
+      else if (path.endsWith('/advance')) {
+        if (hooks.advance) hooks.advance();
+        else {
+          state.state = 'delivering';
+          state.snapshot = {
+            status: 'completed',
+            text: 'Final answer',
+            responseId: grant.responseId,
+            elapsedMs: 200,
+          };
+        }
+      } else if (path.endsWith('/progress/plan')) {
+        state.progress = {
+          revision: body.revision ?? 0,
+          rendererVersion: body.rendererVersion ?? '',
+          text: body.text ?? '',
+          outcome: 'planned',
+          attempts: 0,
+          externalMessageKey: state.progress?.externalMessageKey,
+        };
+      } else if (path.endsWith('/progress/begin')) {
+        if (!state.progress) throw new Error('Missing progress fixture');
+        state.progress.outcome = 'inflight';
+        state.progress.attempts++;
+      } else if (path.endsWith('/progress/settle')) {
+        if (!state.progress || !body.receipt)
+          throw new Error('Missing progress settlement fixture');
+        state.progress = { ...state.progress, ...body.receipt };
+      } else if (path.endsWith('/plan')) {
+        state.plan = body.plan;
+        state.receipts =
+          body.plan?.parts.map((part) => ({
+            operationId: part.operationId,
+            outcome: 'planned',
+            attempts: 0,
+          })) ?? [];
+      } else if (path.includes('/artifacts/')) {
+        const artifact = state.snapshot?.artifacts?.[0];
+        if (!artifact) throw new Error('Missing artifact fixture');
+        return new Response(artifactBytes, {
+          headers: {
+            'Content-Type': 'application/octet-stream',
+            'X-Artifact-Filename': encodeURIComponent(artifact.filename),
+            'X-Artifact-SHA256': artifact.sha256,
+            'X-Artifact-Media-Type': artifact.mediaType,
+          },
+        });
+      } else if (path.endsWith('/delivery/begin')) {
+        const intercepted = hooks.begin?.(body);
+        if (intercepted) return intercepted;
+        const receipt = state.receipts.find((item) => item.operationId === body.operationId);
+        if (!receipt) throw new Error('Missing begin fixture');
+        receipt.outcome = 'inflight';
+        receipt.attempts++;
+      } else if (path.endsWith('/delivery/checkpoint')) {
+        const receipt = state.receipts.find((item) => item.operationId === body.operationId);
+        if (!receipt) throw new Error('Missing checkpoint fixture');
+        receipt.upload = body.upload;
+        if (hooks.checkpoint) return hooks.checkpoint();
+      } else if (path.endsWith('/delivery/settle')) {
+        const receipt = state.receipts.find(
+          (item) => item.operationId === body.receipt?.operationId,
+        );
+        if (!receipt || !body.receipt) throw new Error('Missing settle fixture');
+        Object.assign(receipt, body.receipt);
+      } else if (path.endsWith('/commit')) {
+        const intercepted = hooks.commit?.();
+        if (intercepted) return intercepted;
+        state.state = state.plan?.parts.some(
+          (part) =>
+            part.required &&
+            state.receipts.some(
+              (receipt) =>
+                receipt.operationId === part.operationId && receipt.outcome === 'permanent_failure',
+            ),
+        )
+          ? 'failed'
+          : 'delivered';
+      } else if (path.endsWith('/preview/begin')) {
+        if (!state.preview || state.preview.outcome === 'retryable')
+          state.preview = {
+            rendererVersion: 'slack-preview-v1',
+            outcome: 'inflight',
+            attempts: (state.preview?.attempts ?? 0) + 1,
+          };
+      } else if (path.endsWith('/preview/settle')) {
+        if (!state.preview || !body.receipt) throw new Error('Missing preview settlement fixture');
+        const { outcome, attempts, externalMessageKey, retryAt, errorCode } = body.receipt;
+        state.preview = {
+          rendererVersion: state.preview.rendererVersion,
+          outcome,
+          attempts,
+          ...(externalMessageKey ? { externalMessageKey } : {}),
+          ...(retryAt != null ? { retryAt } : {}),
+          ...(errorCode ? { errorCode } : {}),
+        };
+      } else if (path.endsWith('/cancel')) {
+        state.cancellationRequested = true;
+        return json({ cancellationRequested: true });
+      } else throw new Error('Unexpected backend fixture path');
+      return json(snapshot());
+    },
+  );
+  const slackTransport = jest.fn<ReturnType<typeof fetch>, Parameters<typeof fetch>>(
+    async (input, init) => {
+      const method = new URL(String(input)).pathname.split('/').at(-1) ?? '';
+      const body = new URLSearchParams(String(init?.body));
+      slackRequests.push({ method, body });
+      if (hooks.slack) return hooks.slack(method, body, init?.signal);
+      if (method === 'files.getUploadURLExternal')
+        return slackOK({ file_id: 'F1', upload_url: 'http://127.0.0.1:8080/upload' });
+      if (method === 'upload') return new Response('ok');
+      if (method === 'files.completeUploadExternal') return slackOK({ files: [{ id: 'F1' }] });
+      if (method === 'agents.sessions.setStatus') return slackOK();
+      return slackOK({
+        channel: 'C1',
+        ts:
+          method === 'chat.update'
+            ? body.get('ts')
+            : `123.${789 + slackRequests.filter((request) => request.method === 'chat.postMessage').length}`,
+      });
+    },
+  );
+  const client = new ChannelClient(config, backend);
+  const slack = new SlackClient(config, log, slackTransport);
+  const worker = new ChannelWorker(config, client, slack, log);
+  const savedPlan = (artifacts = false, text = 'Saved final answer') => {
+    state.state = 'delivering';
+    state.snapshot = {
+      status: 'completed',
+      text,
+      responseId: grant.responseId,
+      elapsedMs: 200,
+    };
+    if (artifacts)
+      state.snapshot.artifacts = [
+        {
+          artifactId: 'artifact-1',
+          filename: 'report.txt',
+          bytes: artifactBytes.length,
+          mediaType: 'text/plain',
+          sha256: createHash('sha256').update(artifactBytes).digest('hex'),
+        },
+      ];
+    state.plan = makeSlackPlan(state, true);
+    state.receipts = state.plan.parts.map((part) => ({
+      operationId: part.operationId,
+      outcome: 'planned',
+      attempts: 0,
+    }));
+  };
+  const savedProgress = (key = 'C1:123.700') => {
+    state.progress = {
+      revision: 1,
+      rendererVersion: 'slack-progress-v1',
+      text: 'Completed.',
+      outcome: 'confirmed',
+      attempts: 1,
+      externalMessageKey: key,
+    };
+  };
+  const execute = () => worker.process({ ...lease, run: snapshot() }, controller.signal);
+  const paths = () => requests.map((request) => request.path);
+  return {
+    config,
+    bundle,
+    state,
+    grant,
+    lease,
+    requests,
+    slackRequests,
+    artifactBytes,
+    controller,
+    log,
+    hooks,
+    backend,
+    slackTransport,
+    worker,
+    savedPlan,
+    savedProgress,
+    execute,
+    paths,
+  };
+}
+
+describe('durable Channels worker', () => {
+  test('a reduced server delivery budget reaches the persisted plan and completes without optional uploads', async () => {
+    const f = fixture();
+    f.bundle.delivery = { maxDeliveryParts: 1 };
+    f.hooks.advance = () => {
+      f.state.state = 'delivering';
+      f.state.snapshot = {
+        status: 'completed',
+        text: 'Final answer',
+        responseId: 'resp_test',
+        elapsedMs: 200,
+        artifacts: [
+          {
+            artifactId: 'file-1',
+            filename: 'report.txt',
+            mediaType: 'text/plain',
+            bytes: 1,
+            sha256: 'a'.repeat(64),
+          },
+        ],
+      };
+    };
+    await f.execute();
+    expect(f.state.plan?.parts).toHaveLength(1);
+    expect(f.state.plan?.parts[0].text).toContain('Final answer');
+    expect(f.state.plan?.parts[0].text).toContain('omitted');
+    expect(f.slackRequests.some((request) => request.method.startsWith('files.'))).toBe(false);
+    expect(f.state.state).toBe('delivered');
+  });
+
+  test.each([false, true])(
+    'uses the current server lifecycle-reaction policy (%s)',
+    async (enabled) => {
+      const f = fixture();
+      f.bundle.gateway.lifecycleReactions = enabled;
+      await f.execute();
+      const reactions = f.slackRequests.filter((request) =>
+        request.method.startsWith('reactions.'),
+      );
+      expect(reactions.map((request) => [request.method, request.body.get('name')])).toEqual(
+        enabled
+          ? [
+              ['reactions.add', 'eyes'],
+              ['reactions.add', 'hourglass_flowing_sand'],
+              ['reactions.remove', 'hourglass_flowing_sand'],
+              ['reactions.add', 'white_check_mark'],
+            ]
+          : [],
+      );
+      expect(f.state.state).toBe('delivered');
+    },
+  );
+
+  test('executes only through a bound Responses grant and persists progress before writes', async () => {
+    const f = fixture();
+    delete f.grant.responseId;
+    await f.execute();
+    const responseRequests = f.requests.filter((request) =>
+      request.path.startsWith('/api/agents/v1/responses'),
+    );
+    expect(responseRequests.map((request) => request.authorization)).toEqual([
+      'Bearer sk-bound-test',
+      'Bearer sk-bound-test',
+    ]);
+    expect(responseRequests[0].key).toBe('channel:run-1');
+    expect(responseRequests[0].body).toMatchObject({
+      model: 'agent-1',
+      input: 'hello',
+      background: true,
+      store: true,
+      stream: false,
+    });
+    expect(f.paths().some((path) => path.endsWith('/response/bind'))).toBe(true);
+    const writes = f.slackRequests.filter((request) =>
+      ['chat.postMessage', 'chat.update'].includes(request.method),
+    );
+    expect(writes.map((request) => request.method)).toEqual([
+      'chat.postMessage',
+      'chat.update',
+      'chat.postMessage',
+    ]);
+    expect(writes[0].body.get('text')).toBe(':hourglass_flowing_sand: Working…');
+    expect(writes[1].body.get('text')).toBe(':white_check_mark: Completed.');
+    expect(f.paths().filter((path) => path.endsWith('/progress/begin'))).toHaveLength(2);
+    expect(f.paths().filter((path) => path.endsWith('/progress/settle'))).toHaveLength(2);
+    expect(f.state.state).toBe('delivered');
+  });
+
+  test('removes successful progress only after answer receipts settle and before commit', async () => {
+    const f = fixture();
+    f.hooks.slack = async (method, body) => {
+      if (method === 'chat.delete') {
+        expect(
+          f.state.receipts
+            .filter((receipt) => receipt.operationId.includes(':reply:'))
+            .every((receipt) => receipt.outcome === 'confirmed'),
+        ).toBe(true);
+        expect(f.paths().some((path) => path.endsWith('/commit'))).toBe(false);
+        expect(body.get('channel')).toBe('C1');
+        expect(body.get('ts')).toBe('123.700');
+      }
+      return slackOK({ channel: 'C1', ts: method === 'chat.update' ? body.get('ts') : '123.789' });
+    };
+    f.savedPlan();
+    f.savedProgress();
+    await f.execute();
+    expect(f.slackRequests.map((request) => request.method)).toEqual([
+      'chat.postMessage',
+      'chat.delete',
+    ]);
+    expect(f.state.state).toBe('delivered');
+  });
+
+  const deletes = (f: ReturnType<typeof fixture>) =>
+    f.slackRequests.filter((request) => request.method === 'chat.delete');
+
+  const ended = (status: 'failed' | 'cancelled') => {
+    const f = fixture();
+    f.savedProgress();
+    f.hooks.advance = () => {
+      f.state.state = 'delivering';
+      f.state.snapshot = { status, text: '', responseId: 'resp_test', elapsedMs: 10 };
+    };
+    return f;
+  };
+  const endings = [
+    ['stopped before any text', 'cancelled', 'This request was cancelled.'],
+    ['failed', 'failed', 'Something went wrong while generating a reply.'],
+  ] as const;
+
+  test.each(endings)(
+    'a run that %s loses its status only after a reply that says so',
+    async (_name, status, reply) => {
+      const f = ended(status);
+      f.hooks.slack = async (method, body) =>
+        slackOK({ channel: 'C1', ts: method === 'chat.update' ? body.get('ts') : '123.789' });
+      await f.execute();
+      const sent = f.slackRequests.filter(({ method }) => method !== 'chat.update');
+      expect(sent.map(({ method }) => method)).toEqual(['chat.postMessage', 'chat.delete']);
+      expect(sent[0].body.get('text')).toContain(reply);
+      expect(sent[1].body.get('ts')).toBe('123.700');
+      expect(f.state.state).toBe('delivered');
+    },
+  );
+
+  test.each(endings)(
+    'a run that %s keeps its status when Slack refuses the reply',
+    async (_name, status) => {
+      const f = ended(status);
+      f.hooks.slack = async (method, body) =>
+        method === 'chat.postMessage'
+          ? json({ ok: false, error: 'channel_not_found' })
+          : slackOK({ channel: 'C1', ts: body.get('ts') });
+      await f.execute();
+      expect(deletes(f)).toHaveLength(0);
+      expect(f.state.progress?.text).toContain(status === 'failed' ? 'Failed.' : 'Cancelled.');
+      expect(f.state.state).toBe('failed');
+    },
+  );
+
+  test('a failed run and its retry leave two replies in the thread and no status message', async () => {
+    const thread = new Map<string, string>();
+    const actions = (blocks: string) => blocks.match(/channel_run_\w+/g) ?? [];
+    const play = async (f: ReturnType<typeof fixture>) => {
+      f.hooks.slack = async (method, body) => {
+        const ts = body.get('ts') ?? `123.${800 + thread.size + f.slackRequests.length}`;
+        if (method === 'chat.delete') thread.delete(ts);
+        else thread.set(ts, `${body.get('text')} ${actions(body.get('blocks') ?? '')}`);
+        return slackOK({ channel: 'C1', ts });
+      };
+      await f.execute();
+    };
+    const failed = fixture();
+    failed.hooks.advance = () => {
+      failed.state.state = 'delivering';
+      failed.state.snapshot = {
+        status: 'failed',
+        text: '',
+        responseId: 'resp_test',
+        elapsedMs: 10,
+        retryable: true,
+      };
+    };
+    await play(failed);
+    const [reply] = thread.values();
+    expect(thread.size).toBe(1);
+    expect(reply).toBe(
+      'Something went wrong while generating a reply. Please try again. channel_run_retry',
+    );
+    await play(fixture());
+    expect([...thread.values()]).toEqual([reply, expect.stringContaining('Final answer')]);
+  });
+
+  test('only the delete that was cut off is tried again, after the run is closed', async () => {
+    const f = fixture();
+    f.savedPlan();
+    f.savedProgress();
+    f.state.preview = {
+      rendererVersion: 'slack-preview-v1',
+      outcome: 'confirmed',
+      attempts: 1,
+      externalMessageKey: 'C1:123.600',
+    };
+    const tries: [string | null, boolean][] = [];
+    f.hooks.slack = async (method, body) => {
+      if (method !== 'chat.delete') return slackOK({ channel: 'C1', ts: '123.789' });
+      const closed = f.state.state === 'delivered';
+      tries.push([body.get('ts'), closed]);
+      return body.get('ts') === '123.700' && !closed
+        ? json({ ok: false, error: 'internal_error' }, 500)
+        : slackOK();
+    };
+    await f.execute();
+    expect(tries).toEqual([
+      ['123.600', false],
+      ['123.700', false],
+      ['123.700', false],
+      ['123.700', false],
+      ['123.700', true],
+    ]);
+    expect(f.log.warn).not.toHaveBeenCalledWith(expect.stringMatching(/^optional_/));
+  });
+
+  test('one time limit ends the second try, however many deletes hang', async () => {
+    const f = fixture();
+    f.savedPlan();
+    f.savedProgress();
+    f.state.preview = {
+      rendererVersion: 'slack-preview-v1',
+      outcome: 'confirmed',
+      attempts: 1,
+      externalMessageKey: 'C1:123.600',
+    };
+    // After the commit only the first limit fires, so a limit per delete would leave one hanging.
+    let second = false;
+    const limits = jest.spyOn(AbortSignal, 'timeout').mockImplementation(() => {
+      const limit = new AbortController();
+      const closed = f.state.state === 'delivered';
+      const fires = !closed || !second;
+      second ||= closed;
+      if (fires) setTimeout(() => limit.abort(new DOMException('too slow', 'TimeoutError')), 20);
+      return limit.signal;
+    });
+    f.hooks.slack = (method, _body, signal) =>
+      method === 'chat.delete'
+        ? new Promise((_resolve, reject) => {
+            if (signal?.aborted) reject(signal.reason);
+            signal?.addEventListener('abort', () => reject(signal.reason));
+          })
+        : Promise.resolve(slackOK({ channel: 'C1', ts: '123.789' }));
+    await f.execute().finally(() => limits.mockRestore());
+    expect(second).toBe(true);
+    expect(f.state.state).toBe('delivered');
+    expect(f.log.warn).toHaveBeenCalledWith('optional_preview_cleanup_unavailable');
+    expect(f.log.warn).toHaveBeenCalledWith('optional_progress_cleanup_unavailable');
+  });
+
+  test.each(['network', 'permanent'] as const)(
+    'cleanup failure (%s) does not fail or replay the answer',
+    async (failure) => {
+      const f = fixture();
+      f.savedPlan();
+      f.savedProgress();
+      f.hooks.slack = async (method) => {
+        if (method === 'chat.delete') {
+          if (failure === 'network') throw new Error('connection lost');
+          return json({ ok: false, error: 'cant_delete_message' });
+        }
+        return slackOK({ channel: 'C1', ts: '123.789' });
+      };
+      await f.execute();
+      expect(f.state.state).toBe('delivered');
+      expect(f.log.warn).toHaveBeenCalledWith('optional_progress_cleanup_unavailable');
+      expect(
+        f.slackRequests.filter((request) => request.method === 'chat.postMessage'),
+      ).toHaveLength(1);
+      expect(f.slackRequests.filter((request) => request.method === 'chat.delete')).toHaveLength(
+        failure === 'network' ? 6 : 1,
+      );
+    },
+  );
+
+  test('recovery cleans known progress without replaying confirmed answer delivery', async () => {
+    const f = fixture();
+    f.savedPlan();
+    f.savedProgress();
+    f.state.receipts.forEach((receipt) =>
+      Object.assign(receipt, { outcome: 'confirmed', externalMessageKey: 'C1:123.789' }),
+    );
+    await f.execute();
+    expect(f.slackRequests.map((request) => request.method)).toEqual(['chat.delete']);
+    expect(f.state.state).toBe('delivered');
+  });
+
+  test('a failed commit retries cleanup without posting the answer again', async () => {
+    const f = fixture();
+    f.savedPlan();
+    f.savedProgress();
+    let commits = 0;
+    f.hooks.commit = () => (commits++ === 0 ? json({ error: 'unavailable' }, 503) : undefined);
+    await expect(f.execute()).rejects.toThrow();
+    await f.execute();
+    expect(f.slackRequests.filter((request) => request.method === 'chat.postMessage')).toHaveLength(
+      1,
+    );
+    expect(f.slackRequests.filter((request) => request.method === 'chat.delete')).toHaveLength(2);
+    expect(f.state.state).toBe('delivered');
+  });
+
+  test('does not commit after the lease signal is aborted during cleanup', async () => {
+    const f = fixture();
+    f.savedPlan();
+    f.savedProgress();
+    f.hooks.slack = async (method) => {
+      if (method === 'chat.delete') f.controller.abort();
+      return slackOK({ channel: 'C1', ts: '123.789' });
+    };
+    await expect(f.execute()).rejects.toThrow('Durable lease lost');
+    expect(f.paths().some((path) => path.endsWith('/commit'))).toBe(false);
+    expect(
+      f.state.receipts
+        .filter((receipt) => receipt.operationId.includes(':reply:'))
+        .every((receipt) => receipt.outcome === 'confirmed'),
+    ).toBe(true);
+  });
+
+  test.each(['C2:123.700', 'C1:123.789'])(
+    'does not delete an invalid or answer address: %s',
+    async (key) => {
+      const f = fixture();
+      f.savedPlan();
+      f.savedProgress(key);
+      f.hooks.slack = async () => slackOK({ channel: 'C1', ts: '123.789' });
+      await f.execute();
+      expect(f.slackRequests.some((request) => request.method === 'chat.delete')).toBe(false);
+      expect(f.log.warn).toHaveBeenCalledWith('optional_progress_cleanup_unavailable');
+      expect(f.state.state).toBe('delivered');
+    },
+  );
+
+  test('retains progress when required answer delivery is uncertain', async () => {
+    const f = fixture();
+    f.savedPlan();
+    f.savedProgress();
+    f.hooks.slack = async () => {
+      throw new Error('connection lost');
+    };
+    await expect(f.execute()).rejects.toThrow('Delivery not confirmed');
+    expect(f.slackRequests.some((request) => request.method === 'chat.delete')).toBe(false);
+    expect(f.paths().some((path) => path.endsWith('/commit'))).toBe(false);
+  });
+
+  test.each(['delivered', 'failed'] as const)(
+    'commits an oversized reply as %s after Slack rejects its blocks',
+    async (state) => {
+      const f = fixture();
+      const text = Array.from(
+        { length: 6 },
+        (_, index) => `Section ${index}: ${'x'.repeat(2500)}`,
+      ).join('\n\n');
+      f.savedPlan(false, text);
+      f.savedProgress();
+      f.hooks.slack = async (method, body) => {
+        if (method === 'chat.update') {
+          expect(f.state.state).toBe('failed');
+          expect(body.get('ts')).toBe('123.700');
+          expect(body.get('text')).toContain('Slack could not deliver the reply');
+          return slackOK({ channel: 'C1', ts: body.get('ts') });
+        }
+        if (method === 'chat.delete') return slackOK();
+        const blocks: { text?: { text: string } }[] = JSON.parse(body.get('blocks') ?? '[]');
+        const blockCharacters = blocks.reduce(
+          (sum, block) => sum + (block.text?.text.length ?? 0),
+          0,
+        );
+        if (blockCharacters > 13_000) return json({ ok: false, error: 'msg_blocks_too_long' });
+        expect(body.get('blocks')).toBe('[]');
+        expect(body.get('text')).toContain(text);
+        expect(body.get('thread_ts')).toBe('123.456');
+        return state === 'delivered'
+          ? slackOK({ channel: 'C1', ts: '123.789' })
+          : json({ ok: false, error: 'channel_not_found' });
+      };
+      await f.execute();
+      expect(f.state.state).toBe(state);
+      expect(f.state.receipts).toEqual([
+        expect.objectContaining({
+          attempts: 1,
+          outcome: state === 'delivered' ? 'confirmed' : 'permanent_failure',
+        }),
+      ]);
+      expect(f.slackRequests.map((request) => request.method)).toEqual([
+        'chat.postMessage',
+        'chat.postMessage',
+        state === 'delivered' ? 'chat.delete' : 'chat.update',
+      ]);
+      expect(f.log.warn).toHaveBeenCalledWith(
+        'slack_api_call_failed:chat.postMessage:200:msg_blocks_too_long',
+      );
+    },
+  );
+
+  test('retries the failed terminal commit without posting again or starting optional delivery', async () => {
+    const f = fixture();
+    f.savedPlan(true);
+    f.hooks.slack = async () => json({ ok: false, error: 'channel_not_found' });
+    let commits = 0;
+    f.hooks.commit = () => (commits++ === 0 ? json({ error: 'unavailable' }, 503) : undefined);
+    await expect(f.execute()).rejects.toThrow();
+    expect(f.state.receipts[0]).toMatchObject({ attempts: 1, outcome: 'permanent_failure' });
+    await f.execute();
+    expect(f.state.state).toBe('failed');
+    expect(f.slackRequests.map((request) => request.method)).toEqual(['chat.postMessage']);
+    expect(f.paths().filter((path) => path.endsWith('/commit'))).toHaveLength(2);
+    expect(f.state.receipts.slice(1).every((receipt) => receipt.outcome === 'planned')).toBe(true);
+  });
+
+  test('reuses a saved immutable plan without preparing or reexecuting Responses', async () => {
+    const f = fixture();
+    f.savedPlan();
+    f.state.snapshot!.text = 'Mutated snapshot must not render';
+    await f.execute();
+    expect(
+      f.slackRequests.find((request) => request.method === 'chat.postMessage')?.body.get('text'),
+    ).toContain('Saved final answer');
+    expect(f.paths().some((path) => /response|advance|\/plan$/.test(path))).toBe(false);
+    expect(f.state.state).toBe('delivered');
+  });
+
+  test.each(['unknown', 'inflight'] as const)(
+    'never replays a required %s delivery',
+    async (outcome) => {
+      const f = fixture();
+      f.savedPlan();
+      f.state.receipts[0].outcome = outcome;
+      await expect(f.execute()).rejects.toThrow('reconciliation');
+      expect(f.slackRequests).toHaveLength(0);
+      expect(f.paths().some((path) => /delivery\/begin|commit|yield/.test(path))).toBe(false);
+    },
+  );
+
+  test('records an uncertain create once and holds it on recovery', async () => {
+    const f = fixture();
+    f.savedPlan();
+    f.hooks.slack = async () => {
+      throw new Error('Uncertain connection reset');
+    };
+    await expect(f.execute()).rejects.toThrow('not confirmed');
+    expect(f.state.receipts[0]).toMatchObject({ outcome: 'unknown', attempts: 1 });
+    await expect(f.execute()).rejects.toThrow('reconciliation');
+    expect(f.slackRequests).toHaveLength(1);
+    expect(f.paths().filter((path) => path.endsWith('/delivery/begin'))).toHaveLength(1);
+  });
+
+  test.each(['apiKey', 'requestKey', 'model', 'input'] as const)(
+    'rejects a changed %s grant before Responses execution',
+    async (field) => {
+      const f = fixture();
+      f.bundle.gateway.nativeSessions = true;
+      if (field === 'apiKey' || field === 'requestKey') f.grant[field] = 'wrong';
+      else f.grant.request[field] = 'wrong';
+      await expect(f.execute()).rejects.toThrow(
+        field === 'apiKey' ? 'Invalid run-bound response credential' : 'Invalid Responses grant',
+      );
+      expect(f.paths().some((path) => path.startsWith('/api/agents/'))).toBe(false);
+    },
+  );
+
+  test('renews independently while a Slack create is slow', async () => {
+    const f = fixture();
+    f.savedPlan();
+    f.lease.leaseExpiresAt = Date.now() + 60;
+    f.hooks.slack = async () => {
+      await delay(120);
+      return slackOK({ channel: 'C1', ts: '123.789' });
+    };
+    await f.execute();
+    expect(f.paths().filter((path) => path.endsWith('/renew')).length).toBeGreaterThan(1);
+    expect(f.state.state).toBe('delivered');
+    expect(f.paths().some((path) => path.endsWith('/yield'))).toBe(false);
+  });
+
+  test('uncertain renewal stops settlement and does not blindly yield an inflight create', async () => {
+    const f = fixture();
+    f.savedPlan();
+    f.lease.leaseExpiresAt = Date.now() + 60;
+    f.hooks.renew = async () => json({ error: 'unavailable' }, 503);
+    f.hooks.slack = async () => {
+      await delay(100);
+      return slackOK({ channel: 'C1', ts: '123.789' });
+    };
+    f.log.warn = () => f.controller.abort();
+    await f.worker.run(f.controller.signal);
+    expect(f.paths().some((path) => path.endsWith('/renew'))).toBe(true);
+    expect(f.state.receipts[0].outcome).toBe('inflight');
+    expect(f.paths().some((path) => /delivery\/settle|commit|yield/.test(path))).toBe(false);
+    expect(f.slackRequests).toHaveLength(1);
+  });
+
+  test('unknown progress is not replayed and cannot safely yield a waiting run', async () => {
+    const f = fixture();
+    f.state.progress = {
+      revision: 1,
+      rendererVersion: 'slack-progress-v1',
+      text: 'Working',
+      outcome: 'unknown',
+      attempts: 1,
+    };
+    f.hooks.advance = () => {
+      f.state.state = 'requires_action';
+      f.state.snapshot = {
+        status: 'requires_action',
+        text: '',
+        responseId: 'resp_test',
+        elapsedMs: 10,
+      };
+    };
+    f.log.warn = () => f.controller.abort();
+    await f.worker.run(f.controller.signal);
+    expect(f.slackRequests).toHaveLength(0);
+    expect(f.paths().some((path) => /progress\/(begin|settle)|yield/.test(path))).toBe(false);
+  });
+
+  test('cleans terminal progress before persisting a final plan', async () => {
+    const f = fixture();
+    f.state.progress = {
+      revision: 1,
+      rendererVersion: 'slack-progress-v1',
+      text: progressText(f.state),
+      outcome: 'confirmed',
+      attempts: 1,
+      externalMessageKey: 'C1:123.700',
+    };
+    await f.execute();
+    expect(f.slackRequests[0].method).toBe('chat.update');
+    expect(f.slackRequests[0].body.get('text')).toBe(':white_check_mark: Completed.');
+    const cleanup = f.paths().findIndex((path) => path.endsWith('/progress/settle'));
+    const final = f.paths().findIndex((path) => path.endsWith('/run-1/plan'));
+    expect(cleanup).toBeLessThan(final);
+    expect(cleanup).toBeGreaterThan(-1);
+  });
+
+  test('checkpoint allocation and upload before completion, without a false failure notice', async () => {
+    const f = fixture();
+    f.savedPlan(true);
+    await f.execute();
+    expect(f.slackRequests.map((request) => request.method)).toEqual([
+      'chat.postMessage',
+      'files.getUploadURLExternal',
+      'upload',
+      'files.completeUploadExternal',
+    ]);
+    expect(
+      f.requests
+        .filter((request) => request.path.endsWith('/delivery/checkpoint'))
+        .map((request) => request.body.upload),
+    ).toEqual([
+      { fileId: 'F1', stage: 'allocated' },
+      { fileId: 'F1', stage: 'uploaded' },
+    ]);
+    expect(
+      f.state.receipts.find((receipt) => receipt.operationId.includes(':artifact:')),
+    ).toMatchObject({
+      outcome: 'confirmed',
+      externalFileId: 'F1',
+      upload: { fileId: 'F1', stage: 'uploaded' },
+    });
+    expect(f.state.state).toBe('delivered');
+  });
+
+  test('unknown artifact completion retains its checkpoint and is never allocated/uploaded again', async () => {
+    const f = fixture();
+    f.savedPlan(true);
+    f.hooks.slack = async (method) => {
+      if (method === 'files.getUploadURLExternal')
+        return slackOK({ file_id: 'F1', upload_url: 'http://127.0.0.1:8080/upload' });
+      if (method === 'upload') return new Response('ok');
+      if (method === 'files.completeUploadExternal')
+        throw new Error('Connection lost after completion');
+      return slackOK({ channel: 'C1', ts: '123.789' });
+    };
+    await f.execute();
+    expect(
+      f.state.receipts.find((receipt) => receipt.operationId.includes(':artifact:')),
+    ).toMatchObject({ outcome: 'unknown', upload: { fileId: 'F1', stage: 'uploaded' } });
+    const before = f.slackRequests.length;
+    await f.execute();
+    expect(f.slackRequests).toHaveLength(before);
+    expect(
+      f.slackRequests.filter((request) => request.method === 'files.getUploadURLExternal'),
+    ).toHaveLength(1);
+    expect(
+      f.slackRequests.filter((request) => request.method === 'files.completeUploadExternal'),
+    ).toHaveLength(1);
+  });
+
+  test('an inflight artifact checkpoint is held, never resumed by allocating a second file', async () => {
+    const f = fixture();
+    f.savedPlan(true);
+    f.state.receipts[0].outcome = 'confirmed';
+    const artifact = f.state.receipts.find((receipt) =>
+      receipt.operationId.includes(':artifact:'),
+    )!;
+    artifact.outcome = 'inflight';
+    artifact.attempts = 1;
+    artifact.upload = { fileId: 'F-existing', stage: 'allocated' };
+    await expect(f.execute()).rejects.toThrow('reconciliation');
+    expect(f.slackRequests).toHaveLength(0);
+    expect(f.paths().some((path) => /delivery\/begin|commit/.test(path))).toBe(false);
+  });
+
+  test('an invalid actor binding cannot create Responses or send Slack output', async () => {
+    const f = fixture();
+    f.state.admission.actor.appId = 'FOREIGN';
+    await expect(f.execute()).rejects.toThrow('binding');
+    expect(f.slackRequests).toHaveLength(0);
+    expect(f.paths().some((path) => /prepare|agents\/v1/.test(path))).toBe(false);
+  });
+
+  test('falls back to the persisted text only after an explicit rich-block rejection', async () => {
+    const f = fixture();
+    f.savedPlan();
+    f.hooks.slack = async (_method, body) =>
+      body.has('blocks') && body.get('blocks') !== '[]'
+        ? slackOK({ ok: false, error: 'invalid_blocks' })
+        : slackOK({ channel: 'C1', ts: '123.789' });
+    await f.execute();
+    expect(f.slackRequests).toHaveLength(2);
+    expect(f.slackRequests[0].body.get('text')).toBe(f.slackRequests[1].body.get('text'));
+    expect(f.slackRequests[1].body.get('blocks')).toBe('[]');
+    expect(f.paths().filter((path) => path.endsWith('/delivery/begin'))).toHaveLength(1);
+    expect(f.state.receipts[0]).toMatchObject({ outcome: 'confirmed', attempts: 1 });
+  });
+
+  test('exhausted optional artifact retries settle as failed instead of blocking final answer commit', async () => {
+    const f = fixture();
+    f.savedPlan(true);
+    f.state.receipts[0].outcome = 'confirmed';
+    const receipt = f.state.receipts.find((item) => item.operationId.includes(':artifact:'))!;
+    receipt.outcome = 'retryable';
+    receipt.attempts = 5;
+    await f.execute();
+    expect(receipt.outcome).toBe('permanent_failure');
+    expect(f.slackRequests.some((request) => request.method === 'files.getUploadURLExternal')).toBe(
+      false,
+    );
+    expect(f.state.state).toBe('delivered');
+  });
+
+  test('does not yield when a renewal becomes uncertain while the independent renewer drains', async () => {
+    const f = fixture();
+    f.bundle.gateway.nativeSessions = true;
+    f.lease.leaseExpiresAt = Date.now() + 60;
+    f.hooks.renew = async () => {
+      await delay(30);
+      return json({ error: 'unavailable' }, 503);
+    };
+    f.hooks.response = async () => {
+      await delay(25);
+      return json({
+        id: 'resp_test',
+        object: 'response',
+        model: 'agent-1',
+        background: true,
+        store: true,
+        status: 'requires_action',
+      });
+    };
+    f.hooks.advance = () => {
+      f.state.state = 'requires_action';
+      f.state.snapshot = {
+        status: 'requires_action',
+        text: '',
+        responseId: 'resp_test',
+        elapsedMs: 10,
+      };
+    };
+    f.log.warn = () => f.controller.abort();
+    await f.worker.run(f.controller.signal);
+    expect(f.paths().some((path) => path.endsWith('/renew'))).toBe(true);
+    expect(f.paths().some((path) => path.endsWith('/yield'))).toBe(false);
+  });
+
+  test('a lost allocation checkpoint acknowledgement cannot trigger binary upload or another allocation', async () => {
+    const f = fixture();
+    f.savedPlan(true);
+    f.hooks.checkpoint = async () => {
+      throw new Error('Checkpoint acknowledgement lost');
+    };
+    await expect(f.execute()).rejects.toThrow('Checkpoint acknowledgement lost');
+    const receipt = f.state.receipts.find((item) => item.operationId.includes(':artifact:'))!;
+    expect(receipt).toMatchObject({
+      outcome: 'inflight',
+      upload: { fileId: 'F1', stage: 'allocated' },
+    });
+    await expect(f.execute()).rejects.toThrow('reconciliation');
+    expect(f.slackRequests.map((request) => request.method)).toEqual([
+      'chat.postMessage',
+      'files.getUploadURLExternal',
+    ]);
+  });
+
+  test('verified unstarted cancellation never creates or polls a Response', async () => {
+    const f = fixture();
+    f.bundle.gateway.nativeSessions = true;
+    f.state.cancellationRequested = true;
+    f.hooks.prepare = () => ({
+      settled: {
+        ...f.state,
+        state: 'delivering',
+        snapshot: { text: '', status: 'cancelled', elapsedMs: 0 },
+      },
+    });
+    await f.execute();
+    expect(f.paths().some((path) => /agents\/v1|advance|response\/bind/.test(path))).toBe(false);
+    expect(
+      f.slackRequests.find((request) => request.method === 'chat.postMessage')?.body.get('text'),
+    ).toContain('This request was cancelled');
+  });
+
+  test('unproved cancellation without a Response cursor is held instead of creating new work', async () => {
+    const f = fixture();
+    f.bundle.gateway.nativeSessions = true;
+    f.state.cancellationRequested = true;
+    delete f.grant.responseId;
+    await expect(f.execute()).rejects.toThrow('awaits reconciliation');
+    expect(f.paths().some((path) => /agents\/v1|advance|response\/bind/.test(path))).toBe(false);
+  });
+
+  test('a canonical cancellation polls only the exact bound Response cancellation route', async () => {
+    const f = fixture();
+    f.bundle.gateway.nativeSessions = true;
+    f.state.cancellationRequested = true;
+    f.hooks.advance = () => {
+      f.state.state = 'delivering';
+      f.state.snapshot = { text: '', status: 'cancelled', responseId: 'resp_test', elapsedMs: 0 };
+    };
+    await f.execute();
+    expect(
+      f.requests
+        .filter((request) => request.path.startsWith('/api/agents/'))
+        .map((request) => request.path),
+    ).toEqual(['/api/agents/v1/responses/resp_test/cancel']);
+    expect(
+      f.slackRequests
+        .filter((request) => request.method === 'agents.sessions.setStatus')
+        .map((request) => request.body.get('status')),
+    ).toEqual(['processing', 'active']);
+  });
+
+  test('requires-action uses native suspended state and one safe actor-lane yield', async () => {
+    const f = fixture();
+    f.bundle.gateway.nativeSessions = true;
+    f.hooks.advance = () => {
+      f.state.state = 'requires_action';
+      f.state.snapshot = {
+        status: 'requires_action',
+        text: '',
+        responseId: 'resp_test',
+        elapsedMs: 10,
+      };
+    };
+    await f.worker.run(f.controller.signal);
+    expect(f.slackRequests.map((request) => [request.method, request.body.get('status')])).toEqual([
+      ['agents.sessions.setStatus', 'processing'],
+      ['agents.sessions.setStatus', 'suspended'],
+    ]);
+    expect(f.paths().filter((path) => path.endsWith('/yield'))).toHaveLength(1);
+    expect(f.paths().some((path) => path.endsWith('/commit'))).toBe(false);
+  });
+});
+
+describe('optional delivery and uncertain execution boundaries', () => {
+  function trace(f: ReturnType<typeof fixture>) {
+    const part = {
+      operationId: 'run-1:trace:0',
+      kind: 'message' as const,
+      required: false,
+      text: '<https://chat.example.com/session|View session>',
+      traceUrl: 'https://chat.example.com/session',
+    };
+    f.state.plan!.parts.push(part);
+    f.state.receipts.push({ operationId: part.operationId, outcome: 'planned', attempts: 0 });
+    return part;
+  }
+  test('an exhausted optional message cannot hold a confirmed required answer or cause a repost', async () => {
+    const f = fixture();
+    f.savedPlan();
+    f.state.receipts[0].outcome = 'confirmed';
+    f.state.plan!.parts.push({
+      operationId: 'notice',
+      kind: 'message',
+      required: false,
+      text: 'Attachment unavailable',
+    });
+    f.state.receipts.push({
+      operationId: 'notice',
+      outcome: 'retryable',
+      attempts: 5,
+      retryAt: Date.now() + 60000,
+    });
+    await f.execute();
+    expect(f.state.state).toBe('delivered');
+    expect(f.slackRequests).toHaveLength(0);
+  });
+  test('a trace omitted by the latest view after answer delivery is skipped before receipt lookup', async () => {
+    const f = fixture();
+    f.savedPlan();
+    const part = trace(f);
+    f.hooks.slack = async () => {
+      f.state.plan!.parts = f.state.plan!.parts.filter((p) => p.operationId !== part.operationId);
+      f.state.receipts = f.state.receipts.filter((p) => p.operationId !== part.operationId);
+      return slackOK({ channel: 'C1', ts: '123.789' });
+    };
+    await f.execute();
+    expect(f.state.state).toBe('delivered');
+    expect(f.slackRequests).toHaveLength(1);
+    expect(f.slackRequests[0].body.get('text')).not.toContain(part.traceUrl);
+  });
+  test.each(['trace_unavailable', 'stale_fence'])(
+    'only the exact trace authority outcome is skippable: %s',
+    async (code) => {
+      const f = fixture();
+      f.savedPlan();
+      f.state.receipts[0].outcome = 'confirmed';
+      const part = trace(f);
+      f.hooks.begin = (body) =>
+        body.operationId === part.operationId ? json({ error: code }, 409) : undefined;
+      if (code === 'trace_unavailable') {
+        await f.execute();
+        expect(f.state.state).toBe('delivered');
+      } else {
+        await expect(f.execute()).rejects.toThrow('HTTP 409');
+        expect(f.state.state).toBe('delivering');
+      }
+      expect(f.slackRequests).toHaveLength(0);
+    },
+  );
+  test('native status success still publishes recovery guidance and suppresses stale review controls', async () => {
+    const f = fixture();
+    f.bundle.gateway.nativeSessions = true;
+    f.hooks.advance = () => {
+      f.state.state = 'requires_action';
+      f.state.snapshot = {
+        status: 'requires_action',
+        text: '',
+        elapsedMs: 10,
+        responseId: 'resp_test',
+        recovery: 'execution_state_unavailable',
+        pendingAction: { actionId: 'stale', kind: 'tool_approval', expiresAt: Date.now() + 60000 },
+      };
+    };
+    await f.worker.run(f.controller.signal);
+    const warning = f.slackRequests.find((r) => r.method === 'chat.postMessage')!;
+    expect(warning.body.get('text')).toContain('do not repeat actions');
+    expect(warning.body.get('text')).toContain('reconcile');
+    expect(warning.body.get('blocks')).not.toContain('channel_run_review');
+    expect(f.slackRequests.some((r) => r.method === 'agents.sessions.setStatus')).toBe(true);
+    expect(f.paths().some((p) => p.endsWith('/yield'))).toBe(true);
+    f.state.cancellationRequested = true;
+    expect(progressText(f.state)).toContain('Cancellation requested.');
+    expect(progressText(f.state)).toContain('do not repeat actions');
+  });
+});
+
+describe('several runs at once', () => {
+  /** One gateway over several runs, each of another person in another thread. */
+  function crowd(size: number) {
+    const runs = Array.from({ length: size }, (_, index) => {
+      const f = fixture();
+      const id = index + 1;
+      const { admission } = f.state;
+      f.state.runId = f.lease.fence.runId = `run-${id}`;
+      admission.externalThreadKey = `C1:${id}.456`;
+      admission.actor.externalUserId = `U${id}`;
+      f.grant.apiKey = `sk-bound-${id}`;
+      f.grant.requestKey = `channel:run-${id}`;
+      delete f.grant.responseId;
+      return f;
+    });
+    const [{ config, log, slackTransport, slackRequests }] = runs;
+    const queue = [...runs];
+    const working = { now: 0, most: 0 };
+    const backend: typeof fetch = async (input, init) => {
+      const url = String(input);
+      if (url.endsWith('/claim')) {
+        const next = queue.shift();
+        if (!next) return new Response(null, { status: 204 });
+        working.most = Math.max(working.most, ++working.now);
+        return json({
+          run: structuredClone(next.state),
+          fence: { ...next.lease.fence, owner: JSON.parse(String(init?.body)).owner },
+          leaseExpiresAt: Date.now() + 60_000,
+        });
+      }
+      const key = new Headers(init?.headers).get('authorization');
+      const f =
+        runs.find(
+          ({ state, grant }) =>
+            url.includes(`/${state.runId}/`) || key === `Bearer ${grant.apiKey}`,
+        ) ?? runs[0];
+      if (url.endsWith('/yield')) {
+        working.now--;
+        queue.push(f);
+        return new Response(null, { status: 204 });
+      }
+      if (url.endsWith('/commit')) working.now--;
+      return f.backend(input, init);
+    };
+    const gateway = () =>
+      new ChannelWorker(
+        config,
+        new ChannelClient(config, backend),
+        new SlackClient(config, log, slackTransport),
+        log,
+      );
+    /** Runs a gateway until `done` holds, then stops it and waits for it to end. */
+    const work = async (concurrency: number, done = () => delivered(runs)) => {
+      const controller = new AbortController();
+      const ended = gateway().run(controller.signal, concurrency);
+      while (!done()) await delay(5);
+      controller.abort();
+      await ended;
+    };
+    const texts = (id: number, method = 'chat.postMessage') =>
+      slackRequests
+        .filter((r) => r.method === method && r.body.get('thread_ts') === `${id}.456`)
+        .map((r) => r.body.get('text'));
+    return { runs, queue, working, work, gateway, texts, log, slackRequests };
+  }
+  const delivered = (runs: ReturnType<typeof fixture>[]) =>
+    runs.every(({ state }) => state.state === 'delivered');
+  const created = (f: ReturnType<typeof fixture>) =>
+    json({
+      id: 'resp_test',
+      object: 'response',
+      model: f.bundle.agent.id,
+      background: true,
+      store: true,
+      status: 'completed',
+    });
+  const answered = [':hourglass_flowing_sand: Working…', expect.stringContaining('Final answer')];
+
+  test('every person is served while the others are still being started', async () => {
+    const c = crowd(3);
+    let started = 0;
+    let open = () => {};
+    const all = new Promise<void>((resolve) => (open = resolve));
+    for (const f of c.runs)
+      f.hooks.response = async () => {
+        if (++started === c.runs.length) open();
+        await all;
+        return created(f);
+      };
+    await c.work(16);
+    for (const id of [1, 2, 3]) expect(c.texts(id)).toEqual(answered);
+    expect(c.log.warn).not.toHaveBeenCalled();
+  });
+
+  test('a run that hangs does not delay the one after it', async () => {
+    const c = crowd(2);
+    const [slow, fast] = c.runs;
+    slow.hooks.response = async () => {
+      while (fast.state.state !== 'delivered') await delay(5);
+      return created(slow);
+    };
+    await c.work(2);
+    expect(c.texts(1)).toEqual(answered);
+    expect(c.texts(2)).toEqual(answered);
+  });
+
+  test('never works on more runs than allowed, and every run gets its turn', async () => {
+    const c = crowd(5);
+    for (const f of c.runs)
+      f.hooks.response = async () => {
+        await delay(20);
+        return created(f);
+      };
+    await c.work(2);
+    expect(c.working.most).toBe(2);
+    for (const id of [1, 2, 3, 4, 5]) expect(c.texts(id)).toEqual(answered);
+  });
+
+  test('a stopped gateway ends all its turns, and the next one finishes each run once', async () => {
+    const c = crowd(3);
+    const finish = c.runs.map(({ hooks }) => hooks.advance);
+    const advanced = new Set<string>();
+    for (const { hooks, state } of c.runs)
+      hooks.advance = () => {
+        advanced.add(state.runId);
+        state.snapshot = { status: 'running', text: '', responseId: 'resp_test', elapsedMs: 1 };
+      };
+    await c.work(16, () => advanced.size === 3);
+    const before = c.runs.map(({ requests }) => requests.length);
+    await delay(50);
+    expect(c.runs.map(({ requests }) => requests.length)).toEqual(before);
+
+    c.runs.forEach(({ hooks }, index) => (hooks.advance = finish[index]));
+    c.queue.push(...c.runs);
+    await c.work(16);
+    for (const id of [1, 2, 3]) expect(c.texts(id)).toEqual(answered);
+  });
+
+  test('a run claimed again waits until its earlier turn has ended', async () => {
+    const c = crowd(1);
+    c.queue.push(c.runs[0]);
+    const worker = c.gateway();
+    const controller = new AbortController();
+    const ends: (() => void)[] = [];
+    jest
+      .spyOn(worker, 'process')
+      .mockImplementation(() => new Promise<void>((resolve) => ends.push(resolve)));
+    const ended = worker.run(controller.signal, 4);
+    while (c.queue.length) await delay(5);
+    await delay(20);
+    expect(ends).toHaveLength(1);
+    ends[0]();
+    while (ends.length < 2) await delay(5);
+    controller.abort();
+    ends[1]();
+    await ended;
+  });
+
+  test.each([
+    ['concurrent_runs_exceeded', 'you already have the most requests running'],
+    ['rate_limit_exceeded', 'you sent many requests in a short time'],
+  ])('says that a run waits for %s, and then answers it once', async (code, reason) => {
+    const c = crowd(1);
+    const [f] = c.runs;
+    const updates = () =>
+      c.slackRequests.filter((r) => r.method === 'chat.update').map((r) => r.body.get('text'));
+    f.hooks.response = async () => {
+      delete f.hooks.response;
+      return json({ error: { message: 'limit', type: 'rate_limit_error', code } }, 429);
+    };
+    const warnings = jest.mocked(c.log.warn).mock.calls;
+    let again = false;
+    await c.work(16, () => {
+      // Its lease ends and the run is claimed again.
+      if (!again && warnings.length) {
+        f.lease.fence.epoch++;
+        again = Boolean(c.queue.push(f));
+      }
+      return delivered(c.runs);
+    });
+    expect(updates()[0]).toContain(reason);
+    expect(updates()[1]).toBe(':hourglass_flowing_sand: Working…');
+    expect(c.texts(1)).toEqual(answered);
+    expect(warnings).toEqual([['channel_service_rate_limited']]);
+  });
+
+  test('a restarted gateway takes back the waiting text of the one before it', async () => {
+    const c = crowd(1);
+    const [f] = c.runs;
+    f.hooks.response = async () =>
+      json({ error: { type: 'rate_limit_error', code: 'concurrent_runs_exceeded' } }, 429);
+    await c.work(16, () => jest.mocked(c.log.warn).mock.calls.length > 0);
+
+    delete f.hooks.response;
+    f.lease.fence.epoch++;
+    c.queue.push(f);
+    await c.work(16);
+    const updates = c.slackRequests.filter((r) => r.method === 'chat.update');
+    expect(updates.map((r) => r.body.get('text')).slice(0, 2)).toEqual([
+      expect.stringContaining('Waiting'),
+      ':hourglass_flowing_sand: Working…',
+    ]);
+    expect(c.texts(1)).toEqual(answered);
+  });
+});
+
+describe('what the status message says while the agent works', () => {
+  type Poll = { activity?: ChannelRunActivity; text?: string; elapsedMs: number };
+  /** Each poll reports what the agent does; after the last one the answer is final. */
+  function works(f: ReturnType<typeof fixture>, polls: Poll[], mode: 'auto' | 'off' = 'auto') {
+    f.bundle.delivery = {
+      maxDeliveryParts: 100,
+      preview: {
+        mode,
+        intervalMs: 250,
+        appendsPerMinute: 60,
+        startsPerMinute: 10,
+        statusIntervalMs: 10_000,
+      },
+    };
+    let poll = 0;
+    let shift = 0;
+    const clock = Date.now.bind(Date);
+    jest.spyOn(Date, 'now').mockImplementation(() => clock() + shift);
+    f.lease.leaseExpiresAt = clock() + 3_600_000;
+    f.hooks.advance = () => {
+      const next = polls[poll++];
+      delete f.state.live;
+      if (!next) {
+        f.state.state = 'delivering';
+        f.state.snapshot = {
+          status: 'completed',
+          text: 'Final answer',
+          responseId: 'resp_test',
+          elapsedMs: 9,
+        };
+        return;
+      }
+      const { activity, text = '', elapsedMs } = next;
+      shift = elapsedMs;
+      f.state.state = 'executing';
+      f.state.snapshot = { status: 'running', text: '', responseId: 'resp_test', elapsedMs };
+      if (activity || text) f.state.live = { text, length: text.length, activity };
+    };
+  }
+  const shown = (f: ReturnType<typeof fixture>) =>
+    f.slackRequests
+      .filter(({ method, body }) => method === 'chat.update' && body.get('text')?.includes('…'))
+      .map(({ body }) => body.get('text'));
+  const recorded = (f: ReturnType<typeof fixture>) =>
+    f.requests.filter(({ path }) => path.endsWith('/progress/plan')).map(({ body }) => body.text);
+  afterEach(() => {
+    jest.restoreAllMocks();
+  });
+
+  test('names a long silent start and how long it takes, without recording it', async () => {
+    const f = fixture();
+    works(f, [
+      { activity: 'thinking', elapsedMs: 2000 },
+      { activity: 'thinking', elapsedMs: 14_000 },
+      { activity: 'writing', text: 'Hello', elapsedMs: 16_000 },
+    ]);
+    await f.execute();
+    expect(shown(f)).toEqual([
+      ':hourglass_flowing_sand: Thinking…',
+      ':hourglass_flowing_sand: Thinking… 10 s',
+      ':hourglass_flowing_sand: Writing…',
+    ]);
+    expect(recorded(f).filter((text) => text?.includes('…'))).toEqual([
+      ':hourglass_flowing_sand: Working…',
+    ]);
+    const [first] = f.slackRequests.filter(({ method }) => method === 'chat.update');
+    expect(first.body.get('blocks')).toContain('channel_run_cancel');
+  });
+
+  test('changes at most once per interval until the agent writes', async () => {
+    const f = fixture();
+    works(f, [
+      { activity: 'thinking', elapsedMs: 1000 },
+      { activity: 'tools', elapsedMs: 3000 },
+      { activity: 'thinking', elapsedMs: 5000 },
+    ]);
+    await f.execute();
+    expect(shown(f)).toEqual([':hourglass_flowing_sand: Thinking…']);
+  });
+
+  test('a failed update is dropped and the answer arrives as always', async () => {
+    const f = fixture();
+    works(f, [{ activity: 'thinking', elapsedMs: 1000 }]);
+    f.hooks.slack = async (method, body) =>
+      method === 'chat.update' && body.get('text')?.includes('Thinking')
+        ? json({ ok: false, error: 'internal_error' }, 500)
+        : slackOK({ channel: 'C1', ts: '123.800' });
+    await f.execute();
+    expect(f.log.warn).toHaveBeenCalledWith('live_status_unavailable');
+    expect(shown(f)).toHaveLength(1);
+    expect(f.state.progress?.outcome).toBe('confirmed');
+    expect(f.state.state).toBe('delivered');
+  });
+
+  test('a channel that shows nothing early keeps its plain status', async () => {
+    const f = fixture();
+    works(f, [{ activity: 'thinking', elapsedMs: 30_000 }], 'off');
+    await f.execute();
+    expect(shown(f)).toEqual([]);
+  });
+
+  test('says a requested cancellation, not what the agent does', async () => {
+    const f = fixture();
+    works(f, [{ activity: 'thinking', elapsedMs: 30_000 }]);
+    f.state.cancellationRequested = true;
+    await f.execute();
+    expect(shown(f)).toEqual([]);
+  });
+
+  test.each<[Poll, string]>([
+    [{ elapsedMs: 9000 }, 'Working…'],
+    [{ elapsedMs: 10_500 }, 'Working… 10 s'],
+    [{ activity: 'tools', elapsedMs: 60_000 }, 'Using tools… 1 min'],
+    [{ activity: 'thinking', elapsedMs: 101_000 }, 'Thinking… 1 min 40 s'],
+    [{ activity: 'writing', elapsedMs: 101_000 }, 'Writing…'],
+  ])('shows %p as "%s"', ({ activity, elapsedMs }, expected) => {
+    const f = fixture();
+    f.state.snapshot = { status: 'running', text: '', responseId: 'resp_test', elapsedMs };
+    f.state.live = { text: '', length: 0, activity };
+    expect(liveStatusText(f.state, 10_000)).toBe(`:hourglass_flowing_sand: ${expected}`);
+  });
+});
+
+describe('streamed preview of the answer so far', () => {
+  /** Each poll shows the next text while the run works; after the last one the answer is final. */
+  function writes(f: ReturnType<typeof fixture>, texts: string[], final = 'Final answer') {
+    f.bundle.delivery = {
+      maxDeliveryParts: 100,
+      preview: {
+        mode: 'auto',
+        intervalMs: 250,
+        appendsPerMinute: 60,
+        startsPerMinute: 10,
+        statusIntervalMs: 10_000,
+      },
+    };
+    let poll = 0;
+    f.hooks.advance = () => {
+      const text = texts[poll++];
+      if (text === undefined) {
+        f.state.state = 'delivering';
+        delete f.state.live;
+        f.state.snapshot = {
+          status: 'completed',
+          text: final,
+          responseId: 'resp_test',
+          elapsedMs: 9,
+        };
+        return;
+      }
+      f.state.state = 'executing';
+      f.state.snapshot = { status: 'running', text: '', responseId: 'resp_test', elapsedMs: 1 };
+      f.state.live = { text, length: text.length };
+    };
+  }
+  const calls = (f: ReturnType<typeof fixture>, method: string) =>
+    f.slackRequests.filter((request) => request.method === method);
+  const methods = (f: ReturnType<typeof fixture>) =>
+    f.slackRequests.map((request) => request.method).filter((method) => method.startsWith('chat.'));
+
+  test('starts one stream, adds only new text, stops it, then replaces it with the final answer', async () => {
+    const f = fixture();
+    writes(f, ['Hello', 'Hello wor', 'Hello world']);
+    f.hooks.slack = async (method) =>
+      method === 'chat.startStream'
+        ? slackOK({ channel: 'C1', ts: '555.001' })
+        : slackOK({ channel: 'C1', ts: '123.800' });
+    await f.execute();
+    const start = calls(f, 'chat.startStream');
+    expect(start).toHaveLength(1);
+    expect(start[0].body.get('markdown_text')).toBe('Hello');
+    expect(start[0].body.get('thread_ts')).toBe('123.456');
+    expect(start[0].body.get('recipient_team_id')).toBe('T1');
+    expect(start[0].body.get('recipient_user_id')).toBe('U1');
+    expect(calls(f, 'chat.appendStream').map((r) => r.body.get('markdown_text'))).toEqual([
+      ' wor',
+      'ld',
+    ]);
+    const order = methods(f);
+    const stop = order.indexOf('chat.stopStream');
+    expect(stop).toBeGreaterThan(order.lastIndexOf('chat.appendStream'));
+    expect(order.lastIndexOf('chat.postMessage')).toBeGreaterThan(stop);
+    expect(calls(f, 'chat.delete').map((r) => r.body.get('ts'))).toContain('555.001');
+    expect(f.state.preview).toMatchObject({
+      outcome: 'confirmed',
+      externalMessageKey: 'C1:555.001',
+    });
+    expect(f.state.state).toBe('delivered');
+  }, 20_000);
+
+  test('a stream whose start could not be recorded is removed again', async () => {
+    const f = fixture();
+    writes(f, ['Hello', 'Hello world']);
+    f.hooks.slack = async (method) =>
+      method === 'chat.startStream'
+        ? slackOK({ channel: 'C1', ts: '555.001' })
+        : slackOK({ channel: 'C1', ts: '123.800' });
+    const backend = f.backend.getMockImplementation();
+    if (!backend) throw new Error('Missing backend fixture');
+    f.backend.mockImplementation(async (input, init) =>
+      new URL(String(input)).pathname.endsWith('/preview/settle')
+        ? json({ error: 'unavailable' }, 503)
+        : backend(input, init),
+    );
+    await expect(f.execute()).rejects.toThrow();
+    expect(calls(f, 'chat.delete').map((r) => r.body.get('ts'))).toEqual(['555.001']);
+  }, 20_000);
+
+  test('a start that cannot be recorded is deleted even when stopping it times out', async () => {
+    const f = fixture();
+    writes(f, ['Hello', 'Hello world']);
+    f.hooks.slack = async (method) => {
+      if (method === 'chat.startStream') return slackOK({ channel: 'C1', ts: '555.001' });
+      if (method === 'chat.stopStream') {
+        await delay(2100);
+        throw new Error('timed out');
+      }
+      return slackOK({ channel: 'C1', ts: '123.800' });
+    };
+    const backend = f.backend.getMockImplementation();
+    if (!backend) throw new Error('Missing backend fixture');
+    f.backend.mockImplementation(async (input, init) =>
+      new URL(String(input)).pathname.endsWith('/preview/settle')
+        ? json({ error: 'unavailable' }, 503)
+        : backend(input, init),
+    );
+    await expect(f.execute()).rejects.toThrow();
+    expect(calls(f, 'chat.delete').map((r) => r.body.get('ts'))).toEqual(['555.001']);
+  }, 20_000);
+
+  test.each([
+    ['its first text', ['```librechat-presentation\n{']],
+    [
+      'added text',
+      ['Here:', 'Here:\n```librechat-presentation\n{', 'Here:\n```librechat-presentation\n{"a"'],
+    ],
+  ])(
+    'a formatted view in %s stops the stream at once, not at the end',
+    async (_, texts) => {
+      const f = fixture();
+      writes(
+        f,
+        texts.map((text) => (texts.length === 1 ? `Intro ${text}` : text)),
+      );
+      let stopsBeforeFinal = 0;
+      f.hooks.slack = async (method) => {
+        if (method === 'chat.startStream') return slackOK({ channel: 'C1', ts: '555.001' });
+        if (method === 'chat.stopStream' && f.state.state === 'executing') stopsBeforeFinal++;
+        return slackOK({ channel: 'C1', ts: '123.800' });
+      };
+      await f.execute();
+      expect(stopsBeforeFinal).toBe(1);
+      expect(calls(f, 'chat.stopStream')).toHaveLength(1);
+      expect(f.state.state).toBe('delivered');
+    },
+    20_000,
+  );
+
+  test.each([
+    [true, 'suspended'],
+    [false, null],
+  ])(
+    'a pause keeps the session waiting when native sessions are %p',
+    async (native, status) => {
+      const f = fixture();
+      writes(f, ['Hello']);
+      f.bundle.gateway.nativeSessions = native;
+      const grow = f.hooks.advance;
+      let poll = 0;
+      f.hooks.advance = () => {
+        if (poll++ === 0) return grow?.();
+        f.state.state = 'requires_action';
+        f.state.snapshot = {
+          status: 'requires_action',
+          text: '',
+          responseId: 'resp_test',
+          elapsedMs: 2,
+        };
+      };
+      f.hooks.slack = async (method) =>
+        method === 'chat.startStream'
+          ? slackOK({ channel: 'C1', ts: '555.001' })
+          : slackOK({ channel: 'C1', ts: '123.800' });
+      await expect(f.execute()).rejects.toThrow();
+      expect(calls(f, 'chat.stopStream').map((r) => r.body.get('session_status'))).toEqual([
+        status,
+      ]);
+    },
+    20_000,
+  );
+
+  test("a server that does not offer previews gets exactly today's calls", async () => {
+    const f = fixture();
+    writes(f, ['Hello', 'Hello world']);
+    f.bundle.delivery = { maxDeliveryParts: 100 };
+    await f.execute();
+    expect(methods(f).some((method) => method.includes('Stream'))).toBe(false);
+    expect(f.paths().some((path) => path.includes('/preview/'))).toBe(false);
+  }, 20_000);
+
+  test('a refused start leaves no preview, delivers as today and is remembered for the workspace', async () => {
+    const f = fixture();
+    writes(f, ['Hello', 'Hello world']);
+    f.hooks.slack = async (method) =>
+      method === 'chat.startStream'
+        ? json({ ok: false, error: 'not_allowed_token_type' })
+        : slackOK({ channel: 'C1', ts: '123.800' });
+    await f.execute();
+    expect(calls(f, 'chat.startStream')).toHaveLength(1);
+    expect(calls(f, 'chat.appendStream')).toHaveLength(0);
+    expect(f.state.preview).toMatchObject({
+      outcome: 'permanent_failure',
+      errorCode: 'stream_refused',
+    });
+    expect(f.log.info).toHaveBeenCalledWith('stream_capability_refused', {
+      reason: 'not_allowed_token_type',
+    });
+    expect(f.state.state).toBe('delivered');
+  }, 20_000);
+
+  test('a start whose outcome is unknown is never repeated and the answer still arrives', async () => {
+    const f = fixture();
+    writes(f, ['Hello', 'Hello world', 'Hello world!']);
+    f.hooks.slack = async (method) =>
+      method === 'chat.startStream'
+        ? json({ ok: false, error: 'internal_error' })
+        : slackOK({ channel: 'C1', ts: '123.800' });
+    await f.execute();
+    expect(calls(f, 'chat.startStream')).toHaveLength(1);
+    expect(f.state.preview).toMatchObject({ outcome: 'unknown' });
+    expect(f.state.state).toBe('delivered');
+  }, 20_000);
+
+  test('updates a stream less often while another answer of the workspace is growing', async () => {
+    const f = fixture();
+    writes(f, ['Hello', 'Hello a', 'Hello a b', 'Hello a b c'], 'Hello a b c d');
+    f.bundle.delivery.preview!.appendsPerMinute = 80;
+    f.hooks.slack = async (method) =>
+      slackOK({ channel: 'C1', ts: method.endsWith('Stream') ? '555.001' : '123.800' });
+    const previews = new Previews();
+    const now = Date.now();
+    previews.keep('run-2', {
+      key: 'C1:777.001',
+      team: 'T1',
+      channel: 'C1',
+      ts: '777.001',
+      shown: 'Other',
+      startedAt: now,
+      lastWrite: now,
+      closed: false,
+    });
+    const worker = new ChannelWorker(
+      f.config,
+      new ChannelClient(f.config, f.backend),
+      new SlackClient(f.config, f.log, f.slackTransport),
+      f.log,
+      previews,
+    );
+    await worker.process({ ...f.lease, run: structuredClone(f.state) }, f.controller.signal);
+    // A look each second, and 80 updates a minute for two streams: one every 1.5 seconds.
+    expect(calls(f, 'chat.appendStream').map((r) => r.body.get('markdown_text'))).toEqual([' a b']);
+  }, 20_000);
+
+  test("another process's stream is only stopped, never added to", async () => {
+    const f = fixture();
+    writes(f, ['Hello world', 'Hello world, again']);
+    f.state.preview = {
+      rendererVersion: 'slack-preview-v1',
+      outcome: 'confirmed',
+      attempts: 1,
+      externalMessageKey: 'C1:555.001',
+    };
+    const worker = new ChannelWorker(
+      f.config,
+      new ChannelClient(f.config, f.backend),
+      new SlackClient(f.config, f.log, f.slackTransport),
+      f.log,
+      new Previews(),
+    );
+    await worker.process({ ...f.lease, run: structuredClone(f.state) }, f.controller.signal);
+    expect(calls(f, 'chat.stopStream')).toHaveLength(1);
+    expect(calls(f, 'chat.startStream')).toHaveLength(0);
+    expect(calls(f, 'chat.appendStream')).toHaveLength(0);
+  }, 20_000);
+
+  test('text that no longer begins with what is shown stops the stream instead of adding to it', async () => {
+    const f = fixture();
+    writes(f, ['Hello', 'Goodbye', 'Goodbye now']);
+    f.hooks.slack = async (method) =>
+      method === 'chat.startStream'
+        ? slackOK({ channel: 'C1', ts: '555.001' })
+        : slackOK({ channel: 'C1', ts: '123.800' });
+    await f.execute();
+    expect(calls(f, 'chat.appendStream')).toHaveLength(0);
+    expect(calls(f, 'chat.stopStream')).toHaveLength(1);
+    expect(f.log.warn).toHaveBeenCalledWith('preview_text_diverged');
+  }, 20_000);
+
+  test("Slack's own stop asks LibreChat to cancel the run and stops adding text", async () => {
+    const f = fixture();
+    writes(f, ['Hello', 'Hello world', 'Hello world!']);
+    f.hooks.slack = async (method) => {
+      if (method === 'chat.startStream') return slackOK({ channel: 'C1', ts: '555.001' });
+      if (method === 'chat.appendStream') return json({ ok: false, error: 'stopped_by_user' });
+      return slackOK({ channel: 'C1', ts: '123.800' });
+    };
+    await f.execute();
+    expect(calls(f, 'chat.appendStream')).toHaveLength(1);
+    const cancel = f.requests.find((request) => request.path.endsWith('/cancel'));
+    expect(cancel?.body).toMatchObject({ revision: 'revision-1', externalChannelId: 'C1' });
+    expect(calls(f, 'chat.stopStream').length).toBeGreaterThanOrEqual(1);
+  }, 20_000);
+
+  test('a pause for input stops the stream where it is', async () => {
+    const f = fixture();
+    writes(f, ['Hello']);
+    let poll = 0;
+    const grow = f.hooks.advance;
+    f.hooks.advance = () => {
+      if (poll++ === 0) return grow?.();
+      f.state.state = 'requires_action';
+      f.state.snapshot = {
+        status: 'requires_action',
+        text: '',
+        responseId: 'resp_test',
+        elapsedMs: 2,
+      };
+      f.state.live = { text: 'Hello there', length: 11 };
+    };
+    f.hooks.slack = async (method) =>
+      method === 'chat.startStream'
+        ? slackOK({ channel: 'C1', ts: '555.001' })
+        : slackOK({ channel: 'C1', ts: '123.800' });
+    await expect(f.execute()).rejects.toThrow();
+    expect(calls(f, 'chat.startStream')).toHaveLength(1);
+    expect(calls(f, 'chat.appendStream')).toHaveLength(0);
+    expect(calls(f, 'chat.stopStream')).toHaveLength(1);
+  }, 20_000);
+
+  test('finalizes a single-part streamed reply in place with remaining tail and trailing blocks', async () => {
+    const f = fixture();
+    f.bundle.gateway.nativeSessions = true;
+    f.state.conversationUrl = 'https://chat.example.com/c/conv-1';
+    writes(f, ['Hello', 'Hello wor', 'Hello world'], 'Hello world!');
+    f.hooks.slack = async (method) =>
+      method === 'chat.startStream' || method === 'chat.stopStream'
+        ? slackOK({ channel: 'C1', ts: '555.001' })
+        : slackOK({ channel: 'C1', ts: '123.800' });
+    await f.execute();
+    expect(calls(f, 'chat.postMessage')).toHaveLength(0);
+    expect(calls(f, 'chat.delete')).toHaveLength(0);
+    const stops = calls(f, 'chat.stopStream');
+    expect(stops).toHaveLength(1);
+    expect(stops[0].body.get('ts')).toBe('555.001');
+    expect(stops[0].body.get('markdown_text')).toBe('!');
+    expect(stops[0].body.get('session_status')).toBe('active');
+    const blocks = JSON.parse(stops[0].body.get('blocks') ?? '[]');
+    expect(blocks.map((block: { type: string }) => block.type)).toEqual([
+      'context',
+      'context_actions',
+    ]);
+    expect(f.state.receipts[0]).toMatchObject({
+      outcome: 'confirmed',
+      externalMessageKey: 'C1:555.001',
+    });
+    expect(f.state.state).toBe('delivered');
+  }, 20_000);
+
+  test('a reply finished in place stays, and only the status message above it goes', async () => {
+    const f = fixture();
+    writes(f, ['Hello', 'Hello world'], 'Hello world!');
+    f.hooks.slack = async (method, body) =>
+      slackOK({
+        channel: 'C1',
+        ts: method === 'chat.startStream' ? '555.001' : (body.get('ts') ?? '123.800'),
+      });
+    await f.execute();
+    expect(f.state.receipts[0].externalMessageKey).toBe('C1:555.001');
+    expect(calls(f, 'chat.delete').map((r) => r.body.get('ts'))).toEqual(['123.800']);
+    expect(f.log.warn).not.toHaveBeenCalled();
+    expect(f.state.state).toBe('delivered');
+  }, 20_000);
+
+  test.each([
+    ['closing inline backtick', 'Use `value`', '`'],
+    ['closing code fence', 'Run:\n```sh\necho hi\n```', '```'],
+    ['trailing less-than sign', 'Check a <', '<'],
+  ])(
+    'flushes a withheld %s when finalizing a stream in place',
+    async (_label, answer, tail) => {
+      const f = fixture();
+      f.bundle.gateway.nativeSessions = true;
+      writes(f, [answer], answer);
+      f.hooks.slack = async (method) =>
+        method === 'chat.startStream' || method === 'chat.stopStream'
+          ? slackOK({ channel: 'C1', ts: '555.001' })
+          : slackOK({ channel: 'C1', ts: '123.800' });
+      await f.execute();
+      expect(calls(f, 'chat.postMessage')).toHaveLength(0);
+      expect(calls(f, 'chat.stopStream')[0].body.get('markdown_text')).toBe(tail);
+      expect(f.state.state).toBe('delivered');
+    },
+    20_000,
+  );
+
+  test('falls back to postMessage and cleans up the preview if in-place stopStream is rejected', async () => {
+    const f = fixture();
+    writes(f, ['Hello', 'Hello world'], 'Hello world!');
+    f.hooks.slack = async (method) => {
+      if (method === 'chat.startStream') return slackOK({ channel: 'C1', ts: '555.001' });
+      if (method === 'chat.stopStream')
+        return json({ ok: false, error: 'message_not_in_streaming_state' });
+      return slackOK({ channel: 'C1', ts: '123.800' });
+    };
+    await f.execute();
+    expect(calls(f, 'chat.stopStream')).toHaveLength(1);
+    const posts = calls(f, 'chat.postMessage');
+    expect(posts.at(-1)?.body.get('text')).toContain('Hello world!');
+    expect(calls(f, 'chat.delete').map((r) => r.body.get('ts'))).toContain('555.001');
+    expect(f.state.receipts[0]).toMatchObject({
+      outcome: 'confirmed',
+      externalMessageKey: 'C1:123.800',
+    });
+    expect(f.state.state).toBe('delivered');
+  }, 20_000);
+
+  test('falls back to postMessage for multi-part replies and deletes the preview', async () => {
+    const f = fixture();
+    const tableReply = 'Intro\n\n| A | B |\n| --- | --- |\n| 1 | 2 |\n\nOutro';
+    writes(f, ['Intro'], tableReply);
+    f.hooks.slack = async (method) =>
+      method === 'chat.startStream'
+        ? slackOK({ channel: 'C1', ts: '555.001' })
+        : slackOK({ channel: 'C1', ts: '123.800' });
+    await f.execute();
+    expect(calls(f, 'chat.stopStream')).toHaveLength(1);
+    expect(calls(f, 'chat.stopStream')[0].body.get('blocks')).toBeNull();
+    expect(calls(f, 'chat.delete').map((r) => r.body.get('ts'))).toContain('555.001');
+    expect(f.state.state).toBe('delivered');
+  }, 20_000);
+});

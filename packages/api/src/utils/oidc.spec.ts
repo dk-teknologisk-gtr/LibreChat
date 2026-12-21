@@ -1,10 +1,19 @@
+import jwt from 'jsonwebtoken';
 import type { IUser } from '@librechat/data-schemas';
 import {
+  getOpenIDBearerAudiences,
+  getOpenIDAuthorizationAudience,
+  getOpenIDAppAccessToken,
+  selectReusableOpenIDBearer,
   OpenIDReauthRequiredError,
   extractOpenIDTokenInfo,
   isOpenIDTokenValid,
   processOpenIDPlaceholders,
   isAccessTokenJwt,
+  hasOpenIDRoleAudience,
+  getOpenIDRoleSource,
+  getOpenIDRequiredRoleSource,
+  selectOpenIDSessionTokens,
 } from './oidc';
 
 describe('OpenID Token Utilities', () => {
@@ -157,6 +166,8 @@ describe('OpenID Token Utilities', () => {
         id: 'user-123',
         provider: 'openid',
         openidId: 'oidc-sub-456',
+        email: 'stored@example.com',
+        name: 'Stored Name',
         federatedTokens: {
           access_token: 'access-token-value',
           id_token: `header.${idTokenPayload}.signature`,
@@ -206,6 +217,8 @@ describe('OpenID Token Utilities', () => {
         id: 'user-123',
         provider: 'openid',
         openidId: 'oidc-sub-456',
+        email: 'stored@example.com',
+        name: 'Stored Name',
         federatedTokens: {
           access_token: 'access-token-value',
           id_token: `header.${idTokenPayload}.signature`,
@@ -230,6 +243,8 @@ describe('OpenID Token Utilities', () => {
         id: 'user-123',
         provider: 'openid',
         openidId: 'oidc-sub-456',
+        email: 'stored@example.com',
+        name: 'Stored Name',
         federatedTokens: {
           access_token: 'access-token-value',
           id_token: `header.${idTokenPayload}.signature`,
@@ -245,7 +260,7 @@ describe('OpenID Token Utilities', () => {
       );
     });
 
-    it('should still enrich identity fields from ID token claims when expires_at is stored', () => {
+    it('keeps identity fields from the authenticated user even when token claims disagree', () => {
       const nowSeconds = Math.floor(Date.now() / 1000);
       const idTokenPayload = Buffer.from(
         JSON.stringify({
@@ -259,6 +274,8 @@ describe('OpenID Token Utilities', () => {
         id: 'user-123',
         provider: 'openid',
         openidId: 'oidc-sub-456',
+        email: 'stored@example.com',
+        name: 'Stored Name',
         federatedTokens: {
           access_token: 'access-token-value',
           id_token: `header.${idTokenPayload}.signature`,
@@ -268,9 +285,10 @@ describe('OpenID Token Utilities', () => {
 
       const result = extractOpenIDTokenInfo(user);
 
-      expect(result?.userId).toBe('claims-sub');
-      expect(result?.userEmail).toBe('claims@example.com');
-      expect(result?.userName).toBe('Claims Name');
+      expect(result?.userId).toBe('oidc-sub-456');
+      expect(result?.userEmail).toBe('stored@example.com');
+      expect(result?.userName).toBe('Stored Name');
+      expect(result?.claims).toMatchObject({ sub: 'claims-sub' });
     });
   });
 
@@ -388,6 +406,29 @@ describe('OpenID Token Utilities', () => {
   });
 
   describe('processOpenIDPlaceholders', () => {
+    it.each(['sk-abc$$def', 'A$&B', 'x$`y', "x$'y", '$1', ''])(
+      'preserves literal OpenID values %j',
+      (value) => {
+        const tokenInfo = {
+          accessToken: value,
+          idToken: value,
+          idTokenExpiresAt: Math.floor(Date.now() / 1000) + 3600,
+          userId: value,
+          userEmail: value,
+          userName: value,
+        };
+        const fields = ['ACCESS_TOKEN', 'USER_ID', 'USER_EMAIL', 'USER_NAME', 'TOKEN'];
+        if (value) fields.push('ID_TOKEN');
+
+        for (const field of fields) {
+          const placeholder = `{{LIBRECHAT_OPENID_${field}}}`;
+          expect(
+            processOpenIDPlaceholders(`prefix-${placeholder}-${placeholder}-suffix`, tokenInfo),
+          ).toBe(`prefix-${value}-${value}-suffix`);
+        }
+      },
+    );
+
     it('should not substitute an expired ID token for the ID token placeholder', () => {
       const nowSeconds = Math.floor(Date.now() / 1000);
       const tokenInfo = {
@@ -848,6 +889,141 @@ describe('OpenID Token Utilities', () => {
       expect(isAccessTokenJwt(undefined, { aud: 'api://resource-app' }, audiences)).toBe(false);
       expect(isAccessTokenJwt('a.b.c', undefined, audiences)).toBe(false);
       expect(isAccessTokenJwt('not-a-jwt', { aud: 'client-id' }, audiences)).toBe(false);
+    });
+  });
+
+  describe('getOpenIDAuthorizationAudience', () => {
+    it('asks for the only configured audience', () => {
+      expect(getOpenIDAuthorizationAudience('librechat')).toBe('librechat');
+    });
+
+    it('asks for the first non-empty entry of a comma-separated list, trimmed', () => {
+      expect(getOpenIDAuthorizationAudience(' , librechat , api://librechat ')).toBe('librechat');
+    });
+
+    it.each([undefined, '', ' ', ' , ,'])('asks for no audience when given %p', (audience) => {
+      expect(getOpenIDAuthorizationAudience(audience)).toBeUndefined();
+    });
+  });
+
+  describe('OpenID app bearer selection', () => {
+    const now = 1_000_000;
+    const audiences = getOpenIDBearerAudiences('client-id', 'api://resource, client-id');
+    const sign = (claims: Record<string, unknown>) => jwt.sign(claims, 'test-secret');
+    const options = { audiences, expiryBufferSeconds: 30, nowSeconds: now };
+    const graphAccess = sign({ exp: now + 600, aud: '00000003-0000-0000-c000-000000000000' });
+    const appAccess = sign({ exp: now + 600, aud: 'api://resource' });
+
+    it('collects the client id and configured audiences once each', () => {
+      expect(audiences).toEqual(['client-id', 'api://resource']);
+      expect(getOpenIDBearerAudiences(undefined, undefined)).toEqual([]);
+    });
+
+    it('prefers a valid ID token over the access token', () => {
+      const idToken = sign({ exp: now + 600, aud: 'client-id' });
+      expect(selectReusableOpenIDBearer({ idToken, accessToken: appAccess }, options)).toEqual({
+        token: idToken,
+        type: 'id_token',
+      });
+    });
+
+    it.each([
+      ['expired', now - 60],
+      ['within the buffer', now + 10],
+    ])('skips a %s ID token and an access token for another resource', (_label, exp) => {
+      const idToken = sign({ exp, aud: 'client-id' });
+      expect(selectReusableOpenIDBearer({ idToken, accessToken: graphAccess }, options)).toBeNull();
+    });
+
+    it('falls back to an access token minted for a configured audience', () => {
+      const idToken = sign({ exp: now - 60, aud: 'client-id' });
+      expect(selectReusableOpenIDBearer({ idToken, accessToken: appAccess }, options)).toEqual({
+        token: appAccess,
+        type: 'access_token',
+      });
+    });
+
+    it('skips malformed and opaque candidates', () => {
+      expect(
+        selectReusableOpenIDBearer({ idToken: 'not-a-jwt', accessToken: 'opaque' }, options),
+      ).toBeNull();
+    });
+
+    it('checks no audience when none is configured, as the verifier does', () => {
+      expect(
+        selectReusableOpenIDBearer({ accessToken: graphAccess }, { ...options, audiences: [] }),
+      ).toEqual({ token: graphAccess, type: 'access_token' });
+    });
+
+    it('keeps the post-refresh access token only when it can pass the bearer audience check', () => {
+      expect(getOpenIDAppAccessToken(appAccess, audiences)).toBe(appAccess);
+      expect(getOpenIDAppAccessToken('opaque-token', audiences)).toBe('opaque-token');
+      expect(getOpenIDAppAccessToken(graphAccess, audiences)).toBeUndefined();
+      expect(getOpenIDAppAccessToken(undefined, audiences)).toBeUndefined();
+    });
+  });
+});
+
+describe('OpenID trust boundaries', () => {
+  const decode = (token?: string) =>
+    token === 'other'
+      ? { aud: 'other-resource', roles: ['ADMIN'] }
+      : { aud: ['other-resource', 'resource-b'], roles: ['USER'] };
+  const env = {
+    OPENID_ROLE_TOKEN_AUDIENCE: ' resource-a, resource-b ',
+    OPENID_CLIENT_ID: 'client',
+  };
+
+  it('accepts only an explicit matching audience, not azp or a client fallback', () => {
+    expect(hasOpenIDRoleAudience(decode('matched'), env)).toBe(true);
+    expect(hasOpenIDRoleAudience({ aud: 'other-resource', azp: 'resource-b' }, env)).toBe(false);
+    expect(hasOpenIDRoleAudience({ aud: 'client' }, env)).toBe(false);
+    expect(hasOpenIDRoleAudience({ roles: ['ADMIN'] }, env)).toBe(false);
+    expect(hasOpenIDRoleAudience({ aud: 'client' }, { OPENID_CLIENT_ID: 'client' })).toBe(true);
+    expect(
+      hasOpenIDRoleAudience(
+        { aud: 'client' },
+        { OPENID_AUDIENCE: 'resource-a', OPENID_CLIENT_ID: 'client' },
+      ),
+    ).toBe(false);
+  });
+
+  it('returns no trusted claims for a mismatched access token while keeping the required-role check active', () => {
+    const previous = process.env.OPENID_ROLE_TOKEN_AUDIENCE;
+    process.env.OPENID_ROLE_TOKEN_AUDIENCE = 'resource-b';
+    try {
+      expect(
+        getOpenIDRoleSource('access', 'admin role', { access_token: 'other' }, {}, decode),
+      ).toBeNull();
+      expect(
+        getOpenIDRequiredRoleSource('ADMIN', 'access', { access_token: 'other' }, {}, decode),
+      ).toBeNull();
+      expect(getOpenIDRequiredRoleSource(undefined, undefined, {}, {}, decode)).toBeUndefined();
+      expect(
+        getOpenIDRequiredRoleSource('USER', 'access', { access_token: 'matched' }, {}, decode),
+      ).toMatchObject({ roles: ['USER'] });
+      expect(
+        getOpenIDRoleSource('access', 'admin role', { access_token: 'matched' }, {}, decode),
+      ).toMatchObject({ roles: ['USER'] });
+    } finally {
+      if (previous === undefined) delete process.env.OPENID_ROLE_TOKEN_AUDIENCE;
+      else process.env.OPENID_ROLE_TOKEN_AUDIENCE = previous;
+    }
+  });
+
+  it('never selects an ID token from cookies', () => {
+    expect(
+      selectOpenIDSessionTokens(undefined, {
+        openid_access_token: 'cookie-access',
+        refreshToken: 'cookie-refresh',
+      }),
+    ).toEqual({
+      accessToken: 'cookie-access',
+      idToken: undefined,
+      refreshToken: 'cookie-refresh',
+    });
+    expect(selectOpenIDSessionTokens({ idToken: 'session-id' }, {})).toMatchObject({
+      idToken: 'session-id',
     });
   });
 });

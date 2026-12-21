@@ -1,15 +1,12 @@
 const fs = require('fs');
 const path = require('path');
-const axios = require('axios');
 const {
   deleteRagFile,
   createLocalFileDeleter,
   stripCacheBust,
+  toLocalUrlPath,
+  resolveLocalFile,
   writeLocalFile,
-  assertRemoteFileURL,
-  getRemoteFileFetchMaxBytes,
-  getRemoteFileFetchTimeoutMs,
-  assertRemoteFileContentLength,
   saveLocalBuffer: saveBufferToLocalPath,
 } = require('@librechat/api');
 const { logger } = require('@librechat/data-schemas');
@@ -55,22 +52,12 @@ async function saveLocalBuffer({ userId, buffer, fileName, basePath = 'images' }
  * @returns {Promise<{ bytes: number, type: string, dimensions: Record<string, number>} | null>}
  *          A promise that resolves to the file metadata if the file is successfully saved, or null if there is an error.
  */
-async function saveFileFromURL({ userId, URL, fileName, basePath = 'images' }) {
+async function saveFileFromURL(
+  { userId, URL, fileName, basePath = 'images' },
+  readRemoteFileBuffer,
+) {
   try {
-    const maxBytes = getRemoteFileFetchMaxBytes();
-    const response = await axios({
-      url: assertRemoteFileURL(URL),
-      responseType: 'arraybuffer',
-      timeout: getRemoteFileFetchTimeoutMs(),
-      maxContentLength: maxBytes,
-      maxBodyLength: maxBytes,
-    });
-    assertRemoteFileContentLength(response.headers, maxBytes);
-
-    const buffer = Buffer.from(response.data, 'binary');
-    if (buffer.length > maxBytes) {
-      throw new Error(`Remote file response too large: ${buffer.length} bytes`);
-    }
+    const buffer = await readRemoteFileBuffer(URL);
 
     const { bytes, type, dimensions, extension } = await getBufferMetadata(buffer);
 
@@ -98,8 +85,8 @@ async function saveFileFromURL({ userId, URL, fileName, basePath = 'images' }) {
 }
 
 /**
- * Constructs a local file path for a given file name and base path. This function simply joins the base
- * path and the file name to create a file path. It does not check for the existence of the file at the path.
+ * Constructs the URL path of a locally stored file from a base path and a file name, with every segment
+ * percent-encoded. It does not check for the existence of the file at the path.
  *
  * @param {Object} params - The parameters object.
  * @param {string} params.fileName - The name of the file for which the path is to be constructed. This should
@@ -111,10 +98,15 @@ async function saveFileFromURL({ userId, URL, fileName, basePath = 'images' }) {
  *          The constructed local file path.
  */
 async function getLocalFileURL({ fileName, basePath = 'images' }) {
-  return path.posix.join('/', basePath, fileName);
+  return toLocalUrlPath(basePath, fileName);
 }
 
-const deleteLocalFile = (req, file) => createLocalFileDeleter({ deleteRagFile, logger })(req, file);
+const deleteLocalFile = (req, file) =>
+  createLocalFileDeleter({
+    deleteRagFile,
+    hasOtherImageReference: require('~/models').hasOtherImageReference,
+    logger,
+  })(req, file);
 
 /**
  * Uploads a file to the specified upload directory.
@@ -141,7 +133,7 @@ async function uploadLocalFile({ req, file, file_id }) {
 
   const fileName = `${file_id}__${path.basename(inputFilePath)}`;
   const newPath = await writeLocalFile(userPath, fileName, inputBuffer);
-  const filepath = path.posix.join('/', 'uploads', req.user.id, path.basename(newPath));
+  const filepath = toLocalUrlPath('uploads', req.user.id, path.basename(newPath));
 
   let height, width;
   if (file.mimetype && file.mimetype.startsWith('image/')) {
@@ -177,7 +169,7 @@ async function getLocalFileStream(req, requestedFilepath) {
         throw new Error(`Invalid file path: ${filepath}`);
       }
 
-      const fullPath = path.join(appConfig.paths.uploads, basePath);
+      const fullPath = await resolveLocalFile(appConfig.paths.uploads, basePath);
       const uploadsDir = appConfig.paths.uploads;
 
       const rel = path.relative(uploadsDir, fullPath);
@@ -195,7 +187,7 @@ async function getLocalFileStream(req, requestedFilepath) {
         throw new Error(`Invalid file path: ${filepath}`);
       }
 
-      const fullPath = path.join(appConfig.paths.imageOutput, basePath);
+      const fullPath = await resolveLocalFile(appConfig.paths.imageOutput, basePath);
       const publicDir = appConfig.paths.imageOutput;
 
       const rel = path.relative(publicDir, fullPath);
