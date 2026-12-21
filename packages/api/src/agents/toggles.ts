@@ -39,7 +39,12 @@ const TOOL_NAMES: Record<string, string> = {
 
 export type EphemeralToolSource = Pick<
   TEphemeralAgent,
-  'web_search' | 'file_search' | 'execute_code' | 'memory' | 'ask_user_question' | 'image_generation'
+  | 'web_search'
+  | 'file_search'
+  | 'execute_code'
+  | 'memory'
+  | 'ask_user_question'
+  | 'image_generation'
 >;
 
 export type SpecToolSource = Pick<

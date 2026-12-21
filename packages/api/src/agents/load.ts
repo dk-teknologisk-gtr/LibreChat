@@ -38,8 +38,7 @@ const { mcp_all, mcp_delimiter } = Constants;
 type ModelParametersWithPromptPrefix = AgentModelParameters & { promptPrefix?: string | null };
 
 /** These OpenAI model families require Responses for reasoning-enabled tool turns. */
-const RESPONSES_TOOL_MODEL_PATTERN =
-  /^gpt-(?:5\.6|6(?:\.\d+)?-(?:astra|sol|luna|terra))(?:-|$)/i;
+const RESPONSES_TOOL_MODEL_PATTERN = /^gpt-(?:5\.6|6(?:\.\d+)?-(?:astra|sol|luna|terra))(?:-|$)/i;
 
 export function requiresResponsesApiForImageGeneration({
   model,

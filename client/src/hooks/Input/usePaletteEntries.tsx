@@ -647,7 +647,6 @@ export default function usePaletteEntries({
     skillsListable,
     canUseWebSearch,
     webSearchEnabled,
-    context?.imageGeneration,
     artifactsEnabled,
     canUseFileSearch,
     fileSearchEnabled,

@@ -28,6 +28,7 @@ import {
   synthesizeToggleToolOptions,
 } from '~/agents/toggles';
 import { requiresEphemeralUserConnection, validateMCPServerConfig } from '~/mcp/utils';
+import { requiresResponsesApiForImageGeneration, withoutDisabledCopy } from './load';
 import { applyModelSpecPreset, resolveModelSpecForEndpoint } from '~/modelSpecs';
 import { resolveMCPClientCapabilityProfile } from '~/mcp/capabilities';
 import { getLookupConcurrency } from '~/utils/concurrency';
@@ -35,7 +36,6 @@ import { getAgentInferencePolicy } from '~/agents/input';
 import { getCustomEndpointConfig } from '~/app/config';
 import { getSafeErrorMetadata } from '~/utils/errors';
 import { mapWithConcurrency } from '~/utils/promise';
-import { requiresResponsesApiForImageGeneration, withoutDisabledCopy } from './load';
 
 const { mcp_all, mcp_delimiter } = Constants;
 
